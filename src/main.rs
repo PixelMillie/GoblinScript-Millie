@@ -25,6 +25,7 @@ mod raise;
 mod ffmpeg;
 mod heads;
 mod lang;
+mod library;
 mod review;
 mod serve;
 mod settings;
@@ -421,6 +422,22 @@ struct Cli {
     #[arg(long)]
     serve: bool,
 
+    /// Browse a folder of existing videos/funscripts in a local web UI.
+    /// No drafting, no transcoding, no crop detection, no inference.
+    #[arg(long, value_name = "DIR", conflicts_with = "serve")]
+    library: Option<PathBuf>,
+
+    /// Read-only: list every video in DIR (its own folder, not subfolders)
+    /// against the cache root: its fingerprint, whether it has a cache, and the
+    /// model its script records. Nothing is written and no model is loaded.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["serve", "library"])]
+    diagnose: Option<PathBuf>,
+
+    /// Undo a batch from its manifest (goblinscript-batch-*.manifest.json):
+    /// remove the files it created and restore the funscripts it replaced.
+    #[arg(long, value_name = "MANIFEST", conflicts_with_all = ["serve", "library", "diagnose"])]
+    undo_batch: Option<PathBuf>,
+
     /// The port `--serve` listens on; 0 picks a free one, which the handshake
     /// line then names.
     #[arg(long, value_name = "PORT", default_value_t = 0)]
@@ -687,12 +704,14 @@ fn parse_range(s: &str) -> Result<(f64, f64), String> {
     Ok((lo, hi))
 }
 
-fn load_bundle(bundle: Option<&Path>) -> Result<Bundle> {
+pub(crate) fn load_bundle(bundle: Option<&Path>) -> Result<Bundle> {
     // Init the runtime right before the session that needs it, so in picker mode
     // this whole (slow) call runs on the loader thread under the startup intro.
-    if !ort::init().commit() {
-        anyhow::bail!("failed to initialize ONNX Runtime");
-    }
+    // `commit()` is false once an environment exists in this process, which is
+    // the normal case for every load after the first (each editor the terminal
+    // opens loads the bundle again), so that answer is not a failure. A runtime
+    // that truly cannot start fails when its session is built, with its own message.
+    let _ = ort::init().commit();
     match bundle {
         Some(dir) => Bundle::from_dir(dir),
         None => {
@@ -1158,6 +1177,11 @@ fn pump_keys(budget: Duration) {
                 theme::cycle();
                 sound::play_click();
             }
+            // the gentle stop: the video in hand finishes, and no more start
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                cancel::stop_after_video();
+                sound::play_click();
+            }
             _ => {}
         }
     }
@@ -1189,7 +1213,7 @@ fn done_line(what: &str, info: &str) -> String {
 }
 
 /// The stage portion of the live line:
-/// `ENCODE ..... [████████░░░░░░]  62%  4.2x, 9s left`.
+/// `ENCODE ..... [â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–‘â–‘â–‘â–‘â–‘â–‘]  62%  4.2x, 9s left`.
 /// The bar width flexes to what is left after the fixed fields so the whole line
 /// stays within the terminal.
 fn stage_body(s: &Stage, width: usize) -> String {
@@ -1271,58 +1295,58 @@ fn nice(p: &Path) -> String {
 
 /// Everything a re-style needs, held after the draft: the head's tracks and
 /// the row clock. A few MB per video -- what makes the review loop free.
-struct DraftOut {
-    name: String,
+pub(crate) struct DraftOut {
+    pub(crate) name: String,
     /// The source video -- the review page streams it when a browser can.
-    src: PathBuf,
+    pub(crate) src: PathBuf,
     /// The shot cuts the tracks were decoded against, video milliseconds on
     /// the draft's clock: what the flag channel and `shot_edges` were built
     /// from. A re-decode at other cuts replaces both together.
-    cuts_ms: Vec<f64>,
+    pub(crate) cuts_ms: Vec<f64>,
     /// The one normalized file this draft decoded from, when a transcode
     /// happened -- the review page's fallback (and, for VR, only) picture.
-    norm: Option<PathBuf>,
-    dst: PathBuf,
-    tracks: style::Tracks,
+    pub(crate) norm: Option<PathBuf>,
+    pub(crate) dst: PathBuf,
+    pub(crate) tracks: style::Tracks,
     /// The trunk `tracks` were decoded by (`Bundle::trunk`). A model on
     /// another trunk needs its own head pass; a model on this one is a
     /// restyle.
-    trunk: String,
+    pub(crate) trunk: String,
     /// The authorship seed `tracks` were decoded at. A review that moves the
     /// seed has to re-run the head stage -- styling cannot reach the
     /// envelope -- and this is what says whether it must.
-    tracks_seed: u64,
+    pub(crate) tracks_seed: u64,
     /// Tracks this draft made and set aside, by (trunk, seed): what a switch
     /// back to a model or a seed already visited takes instead of a head pass.
-    shelf: HashMap<(String, u64), style::Tracks>,
+    pub(crate) shelf: HashMap<(String, u64), style::Tracks>,
     /// The cuts the shelf and the tracks in hand were decoded at. `trunk_key`
     /// covers the graphs and the seed but NOT the cuts, so this is what tells
     /// an edited cut list that nothing cached may be trusted and the head has
     /// to run again. Equal to `cuts_ms` until a review moves a shot boundary.
-    shelf_cuts: Vec<f64>,
-    shot_edges: Vec<usize>,
-    times: Vec<f64>,
-    cache_dir: PathBuf,
-    dur_ms: f64,
+    pub(crate) shelf_cuts: Vec<f64>,
+    pub(crate) shot_edges: Vec<usize>,
+    pub(crate) times: Vec<f64>,
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) dur_ms: f64,
     /// Where this draft's clock starts on the SOURCE clock. Non-zero only for
     /// a VR clip whose prep trimmed a range: everything downstream of the
     /// transcode -- rows, times, tracks, the review page's video -- runs on the
     /// trimmed clip's clock, and this is what puts the written funscript back
     /// on the clock of the file the user actually plays.
-    t0_ms: f64,
+    pub(crate) t0_ms: f64,
     /// This draft came from a reprojected VR source, so the ONLY video that
     /// matches it is the normalized copy -- the original is still two
     /// equirectangular eyes, and reviewing the script against that would be
     /// judging it on a picture the goblins never saw.
-    is_vr: bool,
+    pub(crate) is_vr: bool,
     /// The auto-crop plan as fractions of the frame, when a crop was actually
     /// taken: what the review page draws over the video. `None` = the goblins
     /// saw the whole frame -- the probe skipped, or its answer was identity.
-    crop: Option<autocrop::View>,
+    pub(crate) crop: Option<autocrop::View>,
     /// The model that drafted it, as the bundle's pack name: what the review
     /// re-decodes and re-styles it with, and what its tab says beside a
     /// name another model's draft shares.
-    pack: String,
+    pub(crate) pack: String,
 }
 
 /// A draft as the review page sees it. Probe-and-fallback source choice: the
@@ -1558,7 +1582,7 @@ struct FunMeta<'a> {
 
 /// The seed a style decodes at on this model: the params' own, or the
 /// model's (`u64::MAX` is "whatever the bundle says").
-fn seed_for(b: &Bundle, p: &style::Params) -> u64 {
+pub(crate) fn seed_for(b: &Bundle, p: &style::Params) -> u64 {
     if p.env_seed == u64::MAX {
         b.manifest.env_seed
     } else {
@@ -1579,7 +1603,7 @@ fn seed_for(b: &Bundle, p: &style::Params) -> u64 {
 /// not to a model. Seconds to a minute per clip against milliseconds for a
 /// restyle, which is why the page and the API treat it as work rather than
 /// as a knob.
-fn retrack(d: &mut DraftOut, b: &Bundle, seed: u64) -> Result<()> {
+pub(crate) fn retrack(d: &mut DraftOut, b: &Bundle, seed: u64) -> Result<()> {
     d.pack = b.manifest.pack.clone();
     let key = (b.trunk(), seed);
     if d.trunk == key.0 && d.tracks_seed == seed {
@@ -1600,22 +1624,39 @@ fn retrack(d: &mut DraftOut, b: &Bundle, seed: u64) -> Result<()> {
 /// pass per trunk the draft does not hold yet, at the seed the page opens on,
 /// and the drafted model back in hand. What makes every model on the page a
 /// restyle rather than a wait.
-fn pretrack(d: &mut DraftOut, b: &Bundle, params: &style::Params) -> Result<()> {
+pub(crate) fn pretrack(d: &mut DraftOut, b: &Bundle, params: &style::Params) -> Result<()> {
+    pretrack_at(d, b, params, true).map(|_| ())
+}
+
+/// `pretrack`, with the per-model lines switched off when the caller says one
+/// line of its own will do (a re-cut reads every model again: seven lines per
+/// change is what the console was flooded with).
+pub(crate) fn pretrack_at(
+    d: &mut DraftOut,
+    b: &Bundle,
+    params: &style::Params,
+    say: bool,
+) -> Result<usize> {
+    let mut computed = 0;
     for m in b.pack_names() {
         let mb = b.select(&m)?;
         let key = (mb.trunk(), seed_for(&mb, params));
         if (d.trunk == key.0 && d.tracks_seed == key.1) || d.shelf.contains_key(&key) {
             continue;
         }
-        println!("  {}", style(t!("console.pretrack", model = m)).fg(con(theme().muted)));
+        if say {
+            println!("  {}", style(t!("console.pretrack", model = m)).fg(con(theme().muted)));
+        }
         retrack(d, &mb, key.1)?;
+        computed += 1;
     }
-    retrack(d, b, seed_for(b, params))
+    retrack(d, b, seed_for(b, params))?;
+    Ok(computed)
 }
 
 /// The head stage alone, over the draft's cached latents, on `b`'s trunk at
 /// `seed`: the tracks the encode stage would have made alongside them.
-fn head_pass(d: &DraftOut, b: &Bundle, seed: u64) -> Result<style::Tracks> {
+pub(crate) fn head_pass(d: &DraftOut, b: &Bundle, seed: u64) -> Result<style::Tracks> {
     let mut man = b.manifest.clone();
     man.env_seed = seed;
     let head = b.head_session()?;
@@ -1637,15 +1678,15 @@ fn head_pass(d: &DraftOut, b: &Bundle, seed: u64) -> Result<style::Tracks> {
 
 /// One styled list, on the SOURCE clock, with the readouts the file and the
 /// API carry beside it.
-struct Styled {
-    actions: Vec<style::Action>,
+pub(crate) struct Styled {
+    pub(crate) actions: Vec<style::Action>,
     /// ms ranges the background rhythm replaced
-    filler: Vec<[i64; 2]>,
+    pub(crate) filler: Vec<[i64; 2]>,
     /// ms ranges whose action sequence reads hot under the rarity prior
-    artifacts: Vec<[i64; 2]>,
-    art_rate: f64,
+    pub(crate) artifacts: Vec<[i64; 2]>,
+    pub(crate) art_rate: f64,
     /// the composed decode's run-share phase reading
-    phase_runs: Option<style::PhaseRuns>,
+    pub(crate) phase_runs: Option<style::PhaseRuns>,
 }
 
 /// Compose + shape + write: everything downstream of the head's tracks.
@@ -1666,7 +1707,7 @@ fn restyle(
 /// `restyle` on caller-supplied tracks: the mixed review's write, the same
 /// file path and the same readout, only the rows come from a splice.
 #[allow(clippy::too_many_arguments)]
-fn restyle_mixed(
+pub(crate) fn restyle_mixed(
     d: &DraftOut,
     man: &bundle::Manifest,
     params: &style::Params,
@@ -1685,7 +1726,7 @@ fn restyle_mixed(
 }
 
 /// One styled list as a funscript at `path`.
-fn write_styled(path: &Path, s: &Styled, man: &bundle::Manifest, p: &style::Params) -> Result<()> {
+pub(crate) fn write_styled(path: &Path, s: &Styled, man: &bundle::Manifest, p: &style::Params) -> Result<()> {
     let script = Funscript {
         version: "1.0",
         inverted: false,
@@ -1710,7 +1751,7 @@ fn write_styled(path: &Path, s: &Styled, man: &bundle::Manifest, p: &style::Para
 /// other model's line at the same knobs, written to `compare`. The compared
 /// model is styled first so the draft ends with its own model's tracks in
 /// hand. Returns the script's action count and its model's confidence.
-fn review_style(
+pub(crate) fn review_style(
     d: &mut DraftOut,
     b: &Bundle,
     p: &style::Params,
@@ -1751,7 +1792,7 @@ fn review_style(
 /// `cuts_ms` and `shot_edges` are the draft's own and are restored on every
 /// path, so the page's "reset" always has the original to ask for and the rest
 /// of the program never sees a half-edited draft.
-fn with_cuts<R>(
+pub(crate) fn with_cuts<R>(
     d: &mut DraftOut,
     b: &Bundle,
     p: &style::Params,
@@ -1774,7 +1815,11 @@ fn with_cuts<R>(
             d.shelf.clear();
             d.trunk.clear();
             d.tracks_seed = u64::MAX;
-            pretrack(d, b, p)?;
+            let computed = pretrack_at(d, b, p, false)?;
+            println!(
+                "  {}",
+                style(t!("console.recut", n = computed.to_string())).fg(con(theme().muted))
+            );
             d.shelf_cuts = want.clone();
         }
         body(d)
@@ -1792,7 +1837,7 @@ fn with_cuts<R>(
 /// spans: the base model's tracks fill the clip, then each span's model's rows
 /// are spliced in. The spliced tracks are a CLONE -- the shelf and the draft's
 /// own hand are left alone, so a mixed review never evicts the base model.
-fn mixed_tracks(
+pub(crate) fn mixed_tracks(
     d: &mut DraftOut,
     b: &Bundle,
     p: &style::Params,
@@ -1948,7 +1993,7 @@ fn mixed_tracks(
 /// draft's own: a hit in the shelf or in hand is a clone, otherwise a head
 /// pass. Cloning (a few MB) rather than shelf-swapping keeps a mixed review
 /// from evicting the model the page is otherwise working on.
-fn tracks_for(d: &mut DraftOut, b: &Bundle, seed: u64) -> Result<style::Tracks> {
+pub(crate) fn tracks_for(d: &mut DraftOut, b: &Bundle, seed: u64) -> Result<style::Tracks> {
     let key = (b.trunk(), seed);
     if d.trunk == key.0 && d.tracks_seed == seed {
         return Ok(d.tracks.clone());
@@ -1962,7 +2007,7 @@ fn tracks_for(d: &mut DraftOut, b: &Bundle, seed: u64) -> Result<style::Tracks> 
 /// The row range a millisecond span covers: `times[i]` is row `i`'s ms on the
 /// clip's clock, so both ends are a partition point and a span that starts and
 /// ends inside one row yields an empty range the caller skips.
-fn span_rows(times: &[f64], lo_ms: f64, hi_ms: f64) -> (usize, usize) {
+pub(crate) fn span_rows(times: &[f64], lo_ms: f64, hi_ms: f64) -> (usize, usize) {
     let n = times.len();
     let lo = times.partition_point(|&t| t < lo_ms).min(n);
     let hi = times.partition_point(|&t| t < hi_ms).min(n);
@@ -1973,7 +2018,7 @@ fn span_rows(times: &[f64], lo_ms: f64, hi_ms: f64) -> (usize, usize) {
 /// itself, which `restyle` writes and the API answers with. `pins` are
 /// vertices on the source clock (`style::pin_actions`); a console draft has
 /// none.
-fn style_draft(
+pub(crate) fn style_draft(
     d: &DraftOut,
     man: &bundle::Manifest,
     params: &style::Params,
@@ -1990,7 +2035,7 @@ fn style_draft(
 /// styler, so the knobs, intensity and throttle stay whole-clip whatever the
 /// rows came from.
 #[allow(clippy::too_many_arguments)]
-fn style_draft_with(
+pub(crate) fn style_draft_with(
     d: &DraftOut,
     man: &bundle::Manifest,
     params: &style::Params,
@@ -2129,6 +2174,12 @@ pub enum ScriptKind {
     /// Carries a machine-provenance stamp -- ours (`AUTHOR` / `TAGS`) or
     /// another drafting tool's.
     Ai,
+    /// Written by a batch conversion: a machine script this program re-drafted
+    /// with another model, and `--undo-batch` can put back what it did.
+    Converted,
+    /// Written by a batch conversion that kept no backup: the original it
+    /// replaced is gone for good.
+    ConvertedNoBackup,
     /// No such stamp. Hand-authored scripts never carry one -- though neither
     /// does a generator that stamps nothing, so this is strictly "unstamped".
     Hand,
@@ -2141,6 +2192,8 @@ impl ScriptKind {
     pub fn label(self) -> &'static str {
         match self {
             ScriptKind::Ai => t!("script.kind.ai"),
+            ScriptKind::Converted => t!("script.kind.converted"),
+            ScriptKind::ConvertedNoBackup => t!("script.kind.converted_nobackup"),
             ScriptKind::Hand => t!("script.kind.hand"),
             ScriptKind::Unknown => t!("script.kind.unknown"),
         }
@@ -2178,11 +2231,83 @@ pub fn script_kind(path: &Path) -> ScriptKind {
     if !text.contains("actions") && !text.contains("metadata") {
         return ScriptKind::Unknown; // not a funscript we can read
     }
+    // a batch's own mark comes before the AI stamp it also carries
+    if text.contains("converted_by") {
+        return if text.contains("\"backup\":false") || text.contains("\"backup\": false") {
+            ScriptKind::ConvertedNoBackup
+        } else {
+            ScriptKind::Converted
+        };
+    }
     if AI_MARKERS.iter().any(|m| text.contains(m)) {
         ScriptKind::Ai
     } else {
         ScriptKind::Hand
     }
+}
+
+/// What a converted script started as, from the mark a batch wrote: `"ai"` or
+/// `"hand"`, or `"unknown"` when the mark does not say.
+pub fn converted_base(path: &Path) -> &'static str {
+    use std::io::{Read, Seek, SeekFrom};
+    const WIN: usize = 16 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "unknown";
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    let mut sample = vec![0u8; WIN.min(len)];
+    if f.read_exact(&mut sample).is_err() {
+        return "unknown";
+    }
+    if len > WIN {
+        let mut tail = vec![0u8; WIN];
+        if f.seek(SeekFrom::End(-(WIN as i64))).is_ok() && f.read_exact(&mut tail).is_ok() {
+            sample.extend_from_slice(&tail);
+        }
+    }
+    let text = String::from_utf8_lossy(&sample).to_lowercase();
+    if text.contains("\"converted_from_kind\":\"hand\"") || text.contains("\"converted_from_kind\": \"hand\"") {
+        "hand"
+    } else if text.contains("\"converted_from_kind\":\"ai\"") || text.contains("\"converted_from_kind\": \"ai\"") {
+        "ai"
+    } else {
+        "unknown"
+    }
+}
+
+/// Whether a batch must not replace this script without confirmation: anything
+/// that is not plainly machine-made, and any script the web editor saved (its
+/// metadata carries `hand_edited`, even when the AI stamp is still there).
+pub fn hand_protected(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    // a placeholder with no points yet has nothing to protect
+    let small = std::fs::metadata(path).map(|m| m.len() < 256).unwrap_or(false);
+    if small && library::funscript_actions(path).is_some_and(|a| a.is_empty()) {
+        return false;
+    }
+    if !matches!(
+        script_kind(path),
+        ScriptKind::Ai | ScriptKind::Converted | ScriptKind::ConvertedNoBackup
+    ) {
+        return true;
+    }
+    const WIN: usize = 16 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return true;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    let mut sample = vec![0u8; WIN.min(len)];
+    if f.read_exact(&mut sample).is_err() {
+        return true;
+    }
+    if len > WIN {
+        let mut tail = vec![0u8; WIN];
+        if f.seek(SeekFrom::End(-(WIN as i64))).is_ok() && f.read_exact(&mut tail).is_ok() {
+            sample.extend_from_slice(&tail);
+        }
+    }
+    let text = String::from_utf8_lossy(&sample).to_lowercase();
+    text.contains("\"hand_edited\":true") || text.contains("\"hand_edited\": true")
 }
 
 /// Would this video be skipped for already having a script? Checked by `draft`
@@ -2909,7 +3034,7 @@ fn draft(
     // the normalize, the cuts and the plan all cached, so it pays the 9-frame
     // exposure probe (~1 s) and nothing else before the expensive stage.
     //
-    // ⚠️ The working files must SURVIVE this return. The batch loop's `sweep`
+    // âš ï¸ The working files must SURVIVE this return. The batch loop's `sweep`
     // is what deletes them, and a `Prepared` outcome never enters it -- a
     // deferral is not a finished video, and sweeping here would throw away
     // exactly what the second pass is coming back for.
@@ -3801,7 +3926,7 @@ fn real_main() -> Result<()> {
     // the picker reopens for the next drop of videos -- the app closes only when
     // the user quits the picker (Q). A command line that names videos runs that
     // batch once and exits. The chosen style carries from one batch to the next.
-    let picker_mode = cli.videos.is_empty() && !cli.serve && std::io::stdout().is_terminal();
+    let picker_mode = cli.videos.is_empty() && !cli.serve && cli.library.is_none() && std::io::stdout().is_terminal();
     let show_intro =
         picker_mode && !cli.bench && std::env::var_os("GOBLINSCRIPT_NO_INTRO").is_none();
 
@@ -3884,6 +4009,21 @@ fn real_main() -> Result<()> {
     bundle::set_force_cpu(cli.cpu);
     bundle::pin_attention_kernel();
 
+    // Library mode is a local browser/editor over existing files only. It must
+    // not load the model bundle or touch GPU/inference paths.
+    if let Some(manifest) = cli.undo_batch.as_deref() {
+        for line in library::undo_batch(manifest)? {
+            println!("  {line}");
+        }
+        return Ok(());
+    }
+    if let Some(dir) = cli.diagnose.as_deref() {
+        return library::diagnose(dir, &cache_root);
+    }
+    if let Some(lib) = cli.library.as_deref() {
+        return library::run(lib, !cli.no_browser, cli.bundle.clone(), cache_root.clone());
+    }
+
     // Startup runs in boot order: self-test, then the demo, then the picker --
     // the machine wakes up before it shows off.
     //
@@ -3944,6 +4084,7 @@ fn real_main() -> Result<()> {
         return serve::serve(cli, b, cache_root, params);
     }
 
+
     // The record goes on once the boot sequence is over -- after the startup
     // report and, in picker mode, after the intro. The intro has its own chime
     // playing over it, and two pieces of music at once is neither of them.
@@ -3997,10 +4138,36 @@ fn real_main() -> Result<()> {
                 std::mem::take(&mut report),
                 cli.dl_dir.clone(),
                 cli.dl_args.clone(),
+                cache_root.clone(),
+                settings.keep_cache,
             )? {
                 Some(p) => {
                     cli.videos = p.videos;
+                    if p.backup_hand {
+                        // a hand-made script moved out of the way: the draft then writes
+                        // a new one, and the path is printed where the run can be read
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        for v in &cli.videos {
+                            let script = script_dst(&cli, v);
+                            if script.is_file() && hand_protected(&script) {
+                                match library::keep_backup(&script, stamp, true) {
+                                    Ok(bak) => println!(
+                                        "hand-made script backed up: {} -> {}",
+                                        script.display(),
+                                        bak.display()
+                                    ),
+                                    Err(e) => println!("could not back up {}: {e}", script.display()),
+                                }
+                            }
+                        }
+                    }
                     cli.force = p.force;
+                    // the keep choice made before this run, and the one remembered after it
+                    cli.keep_cache = p.keep_cache;
+                    settings.keep_cache = p.keep_cache;
                     // the picker's switch is the answer for this batch, as a
                     // PREFERENCE rather than a demand: switched on against a
                     // bundle with no mask net it skips the crop and drafts,
@@ -4190,6 +4357,10 @@ fn real_main() -> Result<()> {
                 (0..cli.videos.len()).collect()
             };
             for &i in &batch {
+            if cancel::stop_after_video_requested() {
+                println!("  {}", style(t!("console.stopped")).fg(con(theme().muted)));
+                break;
+            }
             let v = &cli.videos[i];
             // the next video that will actually be drafted -- one already
             // scripted is skipped, and normalizing it would be pure waste
@@ -4296,7 +4467,7 @@ fn real_main() -> Result<()> {
         // it `CropAsk::Now`, its page opened inline, and its answer is already in
         // the cache. So this block is the batch path and only that.
         //
-        // ⚠️ The SAME policy that decides whether the inline page opens decides
+        // âš ï¸ The SAME policy that decides whether the inline page opens decides
         // this one: `--no-crop-edit`, or nobody able to answer (a piped run, no
         // browser), means there is no page at all. Opening one anyway would
         // block a headless batch on a window nobody can see -- the exact failure
@@ -4460,6 +4631,10 @@ fn real_main() -> Result<()> {
                     let _ = std::fs::remove_dir_all(&o.cache_dir);
                 }
             }
+            // The review is over and its answers are on disk: the drafts' tracks
+            // and latents go now, not when the process does. The finished page
+            // keeps its window for the next batch and needs none of them.
+            outs.clear();
         }
 
         // A named-video command line runs the one batch and is done; a failure
@@ -5292,3 +5467,6 @@ mod retrack_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+
+

@@ -43,6 +43,7 @@ if /I "%~1"=="debug" (
 if /I "%~1"=="cuda" (
     echo [build] release ^(CUDA^)
     "%CARGO_BIN%" build --release --features embed,cuda
+    if not errorlevel 1 call :runtime
     goto :done
 )
 
@@ -58,3 +59,21 @@ if errorlevel 1 (
 echo.
 echo [build] done -^> target\release\goblinscript.exe
 endlocal
+exit /b 0
+
+REM The CUDA build runs only beside its runtime: NVIDIA's CUDA and cuDNN DLLs
+REM from cuda-libs\, and Microsoft's ONNX Runtime providers from ort-libs\.
+REM Both folders are gitignored. Fill them once, from a working release folder;
+REM every CUDA build after that copies them into target\release.
+:runtime
+set "MISSING="
+if not exist "cuda-libs\cudart64_12.dll" set "MISSING=cuda-libs"
+if not exist "ort-libs\onnxruntime_providers_cuda.dll" set "MISSING=%MISSING% ort-libs"
+if defined MISSING (
+    echo [build] WARNING: %MISSING% is missing its DLLs -- the release will not start on an NVIDIA card until they are copied in.
+    exit /b 0
+)
+copy /Y "cuda-libs\*.dll" "target\release\" >nul
+copy /Y "ort-libs\*.dll" "target\release\" >nul
+echo [build] copied the CUDA and ONNX Runtime DLLs beside target\release\goblinscript.exe
+exit /b 0

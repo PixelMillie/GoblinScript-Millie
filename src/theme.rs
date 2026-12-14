@@ -122,7 +122,24 @@ pub struct Theme {
 /// The palette table. One row per palette, no computation -- a palette is a set
 /// of decisions, and deriving one from another only makes both harder to tune.
 pub fn theme() -> Theme {
-    match active() {
+    theme_of(active())
+}
+
+/// The opposite pair of a palette: Phosphor with Mono, Amber with CGA. The
+/// legend's key blocks take the opposite palette's colours, so they stand out
+/// from the palette the screen is drawn in.
+pub fn opposite(p: Palette) -> Palette {
+    match p {
+        Palette::Phosphor => Palette::Mono,
+        Palette::Mono => Palette::Phosphor,
+        Palette::Amber => Palette::Cga,
+        Palette::Cga => Palette::Amber,
+    }
+}
+
+/// The colours of one named palette, whichever one is active.
+pub fn theme_of(p: Palette) -> Theme {
+    match p {
         Palette::Phosphor => Theme {
             logo: 118,
             accent: 231,

@@ -184,6 +184,10 @@ pub struct Settings {
     /// MORE pure machine time. That is a trade a person should choose, not one
     /// they should discover.
     pub batch_crop: bool,
+    /// Keep the working files after a drafting run, so a later batch can convert
+    /// the scripts to another model. Chosen in the picker before each run.
+    #[serde(default)]
+    pub keep_cache: bool,
     /// The OFS-SE preview: where to push TCode, and where its little window was
     /// last left.
     ///
@@ -253,6 +257,7 @@ impl Default for Settings {
             rail_width: None,
             raise_window: None,
             batch_crop: false,
+            keep_cache: false,
             tcode: None,
         }
     }

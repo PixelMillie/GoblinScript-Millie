@@ -12,10 +12,10 @@ use crate::theme::{rat, theme, Theme};
 use crate::{is_video, script_kind, videos_in, ScriptKind};
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,6 +27,11 @@ use std::time::{Duration, Instant};
 pub struct Pick {
     pub videos: Vec<PathBuf>,
     pub force: bool,
+    /// Keep the working files after each draft (the choice before the run).
+    pub keep_cache: bool,
+    /// Move each hand-made script that a draft would skip into the backup folder
+    /// first, so the draft writes a new one (the choice on the hand-made prompt).
+    pub backup_hand: bool,
     /// Auto-crop the batch (C in the picker) -- `--autocrop`'s toggle twin.
     pub autocrop: bool,
     /// Show the crop page before each video (K in the picker) --
@@ -166,6 +171,87 @@ struct Row {
     scripted: bool,
 }
 
+/// Where a review batch is: choosing the model, confirming the output, converting
+/// on a worker thread while each video reports its line, or finished.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BatchPhase {
+    Cache,
+    Pick,
+    Output,
+    Confirm,
+    Preview,
+    Running,
+    Done,
+}
+
+/// The review's undo of the newest batch: what undoing it would do, and after
+/// Enter, what it did.
+struct UndoView {
+    manifest: PathBuf,
+    lines: Vec<String>,
+    done: bool,
+}
+
+/// How many outputs the batch's output step offers: beside, replace with a
+/// backup, replace without one.
+const OUTPUT_CHOICES: usize = 3;
+
+/// A review batch: the selected videos of one folder converted to one model,
+/// from the cache root the person points it at.
+struct Batch {
+    phase: BatchPhase,
+    /// The folder the batch works in, the first selected video's.
+    dir: PathBuf,
+    /// The cache root being typed, and why it was refused if it was.
+    cache_input: String,
+    cache_err: Option<String>,
+    /// The editor state for `dir` and this cache root, made once the root is set.
+    state: Option<Arc<Mutex<crate::library::LibState>>>,
+    /// Positions in the folder's scan, the ids the editor knows them by.
+    ids: Vec<usize>,
+    /// Selected videos in other folders, which this batch does not reach.
+    outside: usize,
+    /// The model list, loaded on its own thread: `None` while it loads.
+    models: Arc<Mutex<Option<Result<Vec<String>, String>>>>,
+    cursor: usize,
+    model: Option<String>,
+    /// The output step's choice: 0 = a new file beside each video, 1 = replace.
+    output_cursor: usize,
+    overwrite: bool,
+    lines: Arc<Mutex<Vec<String>>>,
+    done: Arc<AtomicBool>,
+    /// When the run started, the clock the progress line counts on.
+    started: Instant,
+    /// Set by S (or Esc) while a run is going: the video in hand finishes, and
+    /// no more start.
+    stop: Arc<AtomicBool>,
+    /// The dry run's summary and one line per video, shown by the preview step.
+    preview: Vec<String>,
+}
+
+/// Every batch line is also written to `goblinscript-batch.log` beside the exe,
+/// so a long run can be read back after the window is closed.
+fn batch_log_path() -> PathBuf {
+    crate::library::reports_dir().join("goblinscript-batch.log")
+}
+
+fn append_batch_log(line: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(crate::library::reports_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(batch_log_path())
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// `h:mm:ss`, for the batch's clock.
+fn clock(secs: u64) -> String {
+    format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+}
+
 struct App {
     /// `None` = the drive list (above every root).
     cur: Option<PathBuf>,
@@ -267,6 +353,39 @@ struct App {
     stop: Arc<AtomicBool>,
     /// When this picker opened -- the clock the blinking filter cursor runs on.
     started: Instant,
+    /// Tab flips between create and review. Review is this same picker with its
+    /// own legend: Enter and S open the chosen videos in the browser editor.
+    review: bool,
+    /// The editor server for one folder, started on the first open and dropped
+    /// on R or when a video from another folder is opened, so its list always
+    /// matches the folder on screen.
+    review_lib: Option<(PathBuf, crate::library::Handle)>,
+    /// Where each video's own cache lives (`--cache`, or `cache` beside the exe).
+    cache_root: PathBuf,
+    /// Review attaches each video's own cache when it opens (U switches this
+    /// off). Off, the editor reads the video and its script only.
+    review_cache: bool,
+    /// The review batch while it is up (B), replacing the listing.
+    batch: Option<Batch>,
+    /// The undo of the newest batch, while its panel is up (Z).
+    undo: Option<UndoView>,
+    /// Whether the working files are kept after each draft (remembered).
+    keep_cache: bool,
+    /// The keep choice before a run, while it is up: 0 keep, 1 delete.
+    keep_prompt: Option<usize>,
+    /// The hand-made prompt before a run, while it is up: 0 back up, 1 cancel.
+    hand_prompt: Option<usize>,
+    /// The videos a review open is waiting on the hand-made prompt for.
+    hand_pending: Vec<PathBuf>,
+}
+
+/// What a converted script started as, as a kind: its own tag beside the converted one.
+fn base_kind_of(path: &Path) -> ScriptKind {
+    match crate::converted_base(path) {
+        "hand" => ScriptKind::Hand,
+        "ai" => ScriptKind::Ai,
+        _ => ScriptKind::Unknown,
+    }
 }
 
 impl App {
@@ -283,6 +402,7 @@ impl App {
         report: Report,
         dl_dir: Option<PathBuf>,
         dl_args: Vec<String>,
+        cache_root: PathBuf,
     ) -> Self {
         let mut a = Self {
             cur: start,
@@ -323,6 +443,16 @@ impl App {
             probe_gen: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
+            review: false,
+            review_lib: None,
+            cache_root,
+            review_cache: true,
+            batch: None,
+            undo: None,
+            keep_cache: false,
+            keep_prompt: None,
+            hand_prompt: None,
+            hand_pending: Vec::new(),
         };
         a.spawn_probe_pool();
         a.refresh();
@@ -340,8 +470,15 @@ impl App {
         // here, but a picker under test should look like the one a user gets.
         Self::new(
             force, autocrop, crop_edit, None, false, false, true, false, start, report, None,
-            Vec::new(),
+            Vec::new(), PathBuf::from("cache"),
         )
+    }
+
+    /// A finished batch or undo changed files on disk: the listing's kind marks
+    /// are read again, not kept from before the change.
+    fn forget_kinds(&mut self) {
+        self.kinds.lock().unwrap().clear();
+        self.reload();
     }
 
     /// Re-read the folder from disk, then rebuild the view. The ONLY entry
@@ -522,13 +659,48 @@ impl App {
     fn spawn_kind_scan(&self) {
         self.n_ai.store(0, Ordering::Relaxed);
         self.n_hand.store(0, Ordering::Relaxed);
-        let mut todo: Vec<PathBuf> = Vec::new();
+        // A batch writes `<video>.<model>.funscript` beside the original, and the
+        // converted file is the one that carries the mark. So each video's
+        // siblings of that shape are read too, and a converted one is kept under
+        // the video's own `.converted` key, which the row checks first.
+        let names: Vec<String> = self
+            .cur
+            .as_deref()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+            .unwrap_or_default();
+        let mut todo: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         {
-            let have = self.kinds.lock().unwrap();
+            let mut have = self.kinds.lock().unwrap();
+            for v in self.videos.iter() {
+                let stem = v.path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let dir = v.path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let conv = v.path.with_extension("converted");
+                let prefix = format!("{stem}.");
+                let original = format!("{stem}.funscript");
+                for n in names.iter().filter(|n| {
+                    n.starts_with(&prefix) && n.ends_with(".funscript") && **n != original
+                }) {
+                    let cand = dir.join(n);
+                    match have.get(&cand).copied() {
+                        Some(k @ (ScriptKind::Converted | ScriptKind::ConvertedNoBackup)) => {
+                            have.insert(conv.clone(), k);
+                            have.insert(conv.with_extension("base"), base_kind_of(&cand));
+                        }
+                        Some(_) => {}
+                        None => todo.push((cand, Some(conv.clone()))),
+                    }
+                }
+            }
             for v in self.videos.iter().filter(|v| v.scripted) {
                 let script = v.path.with_extension("funscript");
-                match have.get(&script) {
+                match have.get(&script).copied() {
                     // already known this session: count it now, read nothing
+                    Some(ScriptKind::Converted | ScriptKind::ConvertedNoBackup) => {
+                        self.n_ai.fetch_add(1, Ordering::Relaxed);
+                        let base = base_kind_of(&script);
+                        have.insert(v.path.with_extension("base"), base);
+                    }
                     Some(ScriptKind::Ai) => {
                         self.n_ai.fetch_add(1, Ordering::Relaxed);
                     }
@@ -536,7 +708,7 @@ impl App {
                         self.n_hand.fetch_add(1, Ordering::Relaxed);
                     }
                     Some(ScriptKind::Unknown) => {}
-                    None => todo.push(script),
+                    None => todo.push((script, None)),
                 }
             }
         }
@@ -554,23 +726,41 @@ impl App {
             let stop = Arc::clone(&self.stop);
             std::thread::spawn(move || {
                 while cur.load(Ordering::Relaxed) == gen && !stop.load(Ordering::Relaxed) {
-                    let Some(p) = queue.lock().unwrap().pop() else { return };
+                    let Some((p, conv)) = queue.lock().unwrap().pop() else { return };
                     let k = script_kind(&p);
-                    match k {
-                        ScriptKind::Ai => {
-                            n_ai.fetch_add(1, Ordering::Relaxed);
+                    // a converted sibling is a mark on its video, not a script of
+                    // its own, so it is counted with the scripts only when it is the original
+                    if conv.is_none() {
+                        match k {
+                            ScriptKind::Ai | ScriptKind::Converted | ScriptKind::ConvertedNoBackup => {
+                                n_ai.fetch_add(1, Ordering::Relaxed);
+                            }
+                            ScriptKind::Hand => {
+                                n_hand.fetch_add(1, Ordering::Relaxed);
+                            }
+                            ScriptKind::Unknown => {}
                         }
-                        ScriptKind::Hand => {
-                            n_hand.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if matches!(k, ScriptKind::Converted | ScriptKind::ConvertedNoBackup) {
+                        // what the converted script started as: its own tag, beside the converted one
+                        let base = match crate::converted_base(&p) {
+                            "hand" => ScriptKind::Hand,
+                            "ai" => ScriptKind::Ai,
+                            _ => ScriptKind::Unknown,
+                        };
+                        let mut kinds = kinds.lock().unwrap();
+                        if let Some(conv) = &conv {
+                            kinds.insert(conv.clone(), k);
+                            kinds.insert(conv.with_extension("base"), base);
+                        } else {
+                            kinds.insert(p.with_extension("base"), base);
                         }
-                        ScriptKind::Unknown => {}
                     }
                     kinds.lock().unwrap().insert(p, k);
                 }
             });
         }
     }
-
     /// Begin fetching the typed link into the folder being browsed. The fetch
     /// itself runs on its own thread (`dl::start`), so the picker keeps drawing,
     /// keeps dancing, and can cancel.
@@ -714,6 +904,46 @@ impl App {
     fn toggle(&mut self, file: PathBuf) {
         if !self.selected.remove(&file) {
             self.selected.insert(file);
+        }
+    }
+
+    /// A review of a hand-made or hand-edited script goes ahead only after the
+    /// prompt that backs it up.
+    fn review_hand(&self, f: &Path) -> bool {
+        if !self.review {
+            return false;
+        }
+        let s = f.with_extension("funscript");
+        s.is_file() && crate::hand_protected(&s)
+    }
+
+    /// Open these videos in the review, or ask first about any hand-made script
+    /// among them.
+    fn start_review_open(&mut self, paths: Vec<PathBuf>) {
+        if paths.iter().any(|p| self.review_hand(p)) {
+            self.hand_pending = paths;
+            self.hand_prompt = Some(0);
+        } else {
+            self.open_review_videos(&paths);
+        }
+    }
+
+    /// The backup folder the first of these videos' hand-made scripts go to.
+    fn review_backup_dir(&self, paths: &[PathBuf]) -> String {
+        paths
+            .first()
+            .and_then(|v| v.parent())
+            .map(|d| d.join("goblinscript-backups").display().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The hand-made scripts the open prompt is about (review) or the create run
+    /// would skip (create).
+    fn hand_list(&self) -> Vec<PathBuf> {
+        if self.review {
+            self.hand_pending.iter().filter(|p| self.review_hand(p)).cloned().collect()
+        } else {
+            self.hand_conflicts()
         }
     }
 
@@ -1109,6 +1339,9 @@ fn glyph(c: char) -> [&'static str; 5] {
         'R' => ["####.", "#...#", "####.", "#.#..", "#..##"],
         'P' => ["####.", "#...#", "####.", "#....", "#...."],
         'T' => ["#####", "..#..", "..#..", "..#..", "..#.."],
+        'E' => ["#####", "#....", "####.", "#....", "#####"],
+        'V' => ["#...#", "#...#", "#...#", ".#.#.", "..#.."],
+        'W' => ["#...#", "#...#", "#.#.#", "##.##", "#...#"],
         _ => ["     ", "     ", "     ", "     ", "     "],
     }
 }
@@ -1542,6 +1775,123 @@ mod screen_tests {
             }
         }
         crate::theme::set(crate::theme::Palette::Phosphor);
+    }
+
+    /// S asks before a run whether the working files are kept: the choice is
+    /// made in the prompt, and Enter starts the run with it.
+    #[test]
+    fn start_asks_keep_or_delete_before_the_run() {
+        let _lang = speaking("en-US");
+        let mut app = App::plain(false, false, false, None, Report::default());
+        app.selected.insert(PathBuf::from("v.mp4"));
+        assert!(on_key(&mut app, KeyEvent::from(KeyCode::Char('s'))).is_none());
+        assert_eq!(app.keep_prompt, Some(1), "the default is delete, when nothing was kept before");
+        assert!(on_key(&mut app, KeyEvent::from(KeyCode::Up)).is_none());
+        let pick = on_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        let Some(Some(pick)) = pick else {
+            panic!("Enter did not start the run");
+        };
+        assert!(pick.keep_cache, "the cursor was on keep");
+        assert!(app.keep_cache, "the choice is remembered for next time");
+        assert_eq!(pick.videos, vec![PathBuf::from("v.mp4")]);
+    }
+    /// The batch asks for the cache root first: a folder that is not there keeps
+    /// it on that step with a reason, and a real folder moves it on to the models.
+    #[test]
+    fn batch_asks_for_the_cache_root_before_the_models() {
+        let dir = std::env::temp_dir().join(format!("gs_batch_ask_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::plain(false, false, false, None, Report::default());
+        app.batch = Some(Batch {
+            phase: BatchPhase::Cache,
+            dir: dir.clone(),
+            cache_input: String::new(),
+            cache_err: None,
+            state: None,
+            ids: vec![0],
+            outside: 0,
+            models: Arc::new(Mutex::new(None)),
+            cursor: 0,
+            model: None,
+            output_cursor: 0,
+            overwrite: false,
+            lines: Arc::new(Mutex::new(Vec::new())),
+            done: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            preview: Vec::new(),
+            started: Instant::now(),
+        });
+        for c in "Z:\\no\\such\\cache".chars() {
+            on_key(&mut app, KeyEvent::from(KeyCode::Char(c)));
+        }
+        on_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        let b = app.batch.as_ref().expect("batch closed");
+        assert_eq!(b.phase, BatchPhase::Cache);
+        assert!(b.cache_err.is_some());
+        for _ in 0.."Z:\\no\\such\\cache".len() {
+            on_key(&mut app, KeyEvent::from(KeyCode::Backspace));
+        }
+        for c in dir.display().to_string().chars() {
+            on_key(&mut app, KeyEvent::from(KeyCode::Char(c)));
+        }
+        on_key(&mut app, KeyEvent::from(KeyCode::Enter));
+        let b = app.batch.as_ref().expect("batch closed");
+        assert_eq!(b.phase, BatchPhase::Pick, "the folder was accepted but the batch did not move on");
+        assert!(b.state.is_some());
+        app.batch = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review's header is drawn, with its reels and strip of film, at a normal size.
+    #[test]
+    fn review_header_draws_reels_and_film() {
+        let _lang = speaking("en-US");
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut app = App::plain(false, false, false, None, Report::default());
+        app.review = true;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..30u16)
+            .map(|y| (0..120u16).map(|x| buf.cell((x, y)).unwrap().symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("=[o]"), "no strip of film:\n{screen}");
+        assert!(screen.contains("███"), "no REVIEW letters:\n{screen}");
+        assert!(screen.contains("( "), "no camera reel:\n{screen}");
+        println!("{screen}");
+    }
+
+    /// Tab flips the whole screen between create and review: each legend is the
+    /// one on screen while its mode is up, and Tab is the way back.
+    #[test]
+    fn tab_switches_between_create_and_review() {
+        let _lang = speaking("en-US");
+        let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        let text = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            (0..40u16)
+                .map(|y| (0..160u16).map(|x| buf.cell((x, y)).unwrap().symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut app = App::plain(false, false, false, None, Report::default());
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let create = text(&term);
+        assert!(create.contains("switch to review mode"), "create legend has no Tab:\n{create}");
+        assert!(!app.review);
+
+        assert!(on_key(&mut app, KeyEvent::from(KeyCode::Tab)).is_none());
+        assert!(app.review);
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let review = text(&term);
+        assert!(review.contains("switch to create mode"), "review legend has no Tab:\n{review}");
+        assert!(review.contains("open"), "review legend has no Enter:\n{review}");
+        assert!(!review.contains("overwrite existing"), "create toggles leaked into review:\n{review}");
+        assert!(!review.contains("auto-crop"), "create toggles leaked into review:\n{review}");
+
+        assert!(on_key(&mut app, KeyEvent::from(KeyCode::Tab)).is_none());
+        assert!(!app.review);
     }
 
     /// A failed batch used to be a red line the picker painted over on its way
@@ -2482,6 +2832,49 @@ const FOOT_MAX_ROWS: usize = 4;
 
 /// The key guide: one item per key, so the packer only ever wraps BETWEEN
 /// keys -- a key split across two rows would read as two keys.
+/// The create legend: the plain legend, except the Tab key, which is drawn in the
+/// same key block as the review legend so it stands out as the way to switch.
+fn tab_help_items(t: &Theme, opp: &Theme, entries: &[(&str, &str)]) -> Vec<Vec<Span<'static>>> {
+    match entries.first() {
+        Some((k, what)) if *k == "Tab" => {
+            let mut items = vec![vec![
+                Span::styled(
+                    format!(" {k} "),
+                    Style::new()
+                        .fg(rat(opp.chrome_bg))
+                        .bg(rat(opp.accent))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {what}"), Style::new().fg(rat(opp.help))),
+            ]];
+            items.extend(help_items(t, &entries[1..]));
+            items
+        }
+        _ => help_items(t, entries),
+    }
+}
+
+/// The review legend: each key in a block of the theme's accent, with its
+/// description beside it in the help colour. The picker's legend keeps its
+/// plain form.
+fn review_help_items(t: &Theme, entries: &[(&str, &str)]) -> Vec<Vec<Span<'static>>> {
+    entries
+        .iter()
+        .map(|(k, what)| {
+            vec![
+                Span::styled(
+                    format!(" {k} "),
+                    Style::new()
+                        .fg(rat(t.chrome_bg))
+                        .bg(rat(t.accent))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {what}"), Style::new().fg(rat(t.help))),
+            ]
+        })
+        .collect()
+}
+
 fn help_items(t: &Theme, entries: &[(&str, &str)]) -> Vec<Vec<Span<'static>>> {
     entries
         .iter()
@@ -2754,6 +3147,185 @@ fn draw_errors(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(help_rows), help_a);
 }
 
+/// Review's header: REVIEW in block letters between two film reels, the left
+/// one turning one way and the right one the other, over a strip of film that
+/// runs along the bottom. Everything moves on the picker's own redraw clock.
+/// The review header's full art: REVIEW between two cameras, the reels turning.
+const REVIEW_ART: &str = include_str!("review_art.txt");
+
+/// The reels in `line` are `( o )` and `(o)`. The `o` is the spoke: the reels on
+/// the left half of the art take `left`, the right half take `right`, so the two
+/// cameras turn opposite ways. Returns the new line and where the spokes sit.
+fn spin_reels(line: &str, left: char, right: char) -> (String, Vec<usize>) {
+    let mut at: Vec<usize> = Vec::new();
+    for (pat, off) in [("( o )", 2usize), ("(o)", 1usize)] {
+        at.extend(line.match_indices(pat).map(|(i, _)| i + off));
+    }
+    at.sort_unstable();
+    let mid = line.chars().count() / 2;
+    let mut bytes = line.as_bytes().to_vec();
+    for &i in &at {
+        bytes[i] = if line[..i].chars().count() < mid { left } else { right } as u8;
+    }
+    (String::from_utf8(bytes).unwrap_or_else(|_| line.to_string()), at)
+}
+
+/// One art row as spans in the theme: the block letters in the accent, the
+/// reels' spokes in the logo colour, the camera body in the muted tone.
+fn art_line(text: &str, spokes: &[usize], t: &Theme) -> Line<'static> {
+    let muted = Style::new().fg(rat(t.muted));
+    let letters = Style::new().fg(rat(t.accent)).add_modifier(Modifier::BOLD);
+    let reel = Style::new().fg(rat(t.logo)).add_modifier(Modifier::BOLD);
+    let mut runs: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_style = muted;
+    for (i, c) in text.char_indices() {
+        let style = if spokes.contains(&i) {
+            reel
+        } else if "█╗╔═║╝╚".contains(c) {
+            letters
+        } else {
+            muted
+        };
+        if style != run_style && !run.is_empty() {
+            runs.push(Span::styled(std::mem::take(&mut run), run_style));
+        }
+        run_style = style;
+        run.push(c);
+    }
+    if !run.is_empty() {
+        runs.push(Span::styled(run, run_style));
+    }
+    Line::from(runs)
+}
+
+/// The tall review header: REVIEW between two cameras, the reels turning. The
+/// art is cut at the edges of the wordmark, so the left camera sits on the left
+/// edge of the screen, the right camera on the right edge, and the wordmark is
+/// centred between them. A strip of film runs along the bottom.
+fn draw_review_art(f: &mut Frame, area: Rect, t: &Theme, ms: u128) {
+    const SPOKES: [char; 4] = ['|', '/', '-', '\\'];
+    let step = (ms / 160) as usize;
+    let left = SPOKES[step % 4];
+    let right = SPOKES[(4 - step % 4) % 4];
+    let raw: Vec<&str> = REVIEW_ART.lines().collect();
+    let rows: Vec<Line> = raw
+        .iter()
+        .map(|r| {
+            let (spun, spokes) = spin_reels(r, left, right);
+            art_line(&spun, &spokes, t)
+        })
+        .collect();
+    // the wordmark's ink, row by row, is where each camera stops
+    let is_ink = |c: char| "█╗╔═║╝╚".contains(c);
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for r in &raw {
+        let cols: Vec<char> = r.chars().collect();
+        if let Some(a) = cols.iter().position(|&c| is_ink(c)) {
+            lo = lo.min(a);
+        }
+        if let Some(b) = cols.iter().rposition(|&c| is_ink(c)) {
+            hi = hi.max(b + 1);
+        }
+    }
+    let width = raw.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    if lo == usize::MAX || hi <= lo {
+        lo = width / 2;
+        hi = lo;
+    }
+    let [art_a, strip_a] = Layout::vertical([
+        Constraint::Length(rows.len() as u16),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    // the right camera ends one space short of the screen's edge, wherever its
+    // art's trailing blanks put it: the cut is at its last drawn column
+    let last = raw
+        .iter()
+        .filter_map(|r| r.chars().collect::<Vec<char>>().iter().rposition(|&c| c != ' '))
+        .max()
+        .unwrap_or(width.saturating_sub(2));
+    let right_end = (last + 2).min(width).max(hi);
+    let [left_a, mid_a, right_a] = Layout::horizontal([
+        Constraint::Length(lo as u16),
+        Constraint::Min(0),
+        Constraint::Length(right_end.saturating_sub(hi) as u16),
+    ])
+    .areas(art_a);
+    let part = |from: usize, to: usize| -> Vec<Line<'static>> {
+        rows.iter().map(|l| slice_line(l, from, to)).collect()
+    };
+    f.render_widget(Paragraph::new(part(0, lo)), left_a);
+    f.render_widget(Paragraph::new(part(lo, hi)).alignment(Alignment::Center), mid_a);
+    f.render_widget(Paragraph::new(part(hi, right_end)), right_a);
+    let w = area.width as usize;
+    let film: String = "=[o]".repeat(w / 4 + 2).chars().skip(step % 4).take(w).collect();
+    let holes = Style::new().fg(rat(t.accent));
+    let edge = Style::new().fg(rat(t.muted));
+    let spans: Vec<Span<'static>> = film
+        .chars()
+        .map(|c| Span::styled(c.to_string(), if c == 'o' { holes } else { edge }))
+        .collect();
+    f.render_widget(Paragraph::new(Line::from(spans)), strip_a);
+}
+
+/// The columns `from..to` of a line, keeping each span's style.
+fn slice_line(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut col = 0usize;
+    for span in &line.spans {
+        let mut piece = String::new();
+        for c in span.content.chars() {
+            if col >= from && col < to {
+                piece.push(c);
+            }
+            col += 1;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, span.style));
+        }
+    }
+    Line::from(out)
+}
+fn draw_review_compact(f: &mut Frame, area: Rect, t: &Theme, ms: u128) {
+    const SPOKES: [char; 4] = ['|', '/', '-', '\\'];
+    let step = (ms / 180) as usize;
+    let reel = |s: char| -> [String; 3] {
+        [" ___ ".to_string(), format!("/ {s} \\"), "\\___/".to_string()]
+    };
+    let left = reel(SPOKES[step % 4]);
+    let right = reel(SPOKES[(4 - step % 4) % 4]);
+    let word: Vec<[&str; 5]> = "REVIEW".chars().map(glyph).collect();
+    let mut lines: Vec<Line> = Vec::new();
+    for row in 0..5 {
+        let side = |reel: &[String; 3]| -> String {
+            if (1..=3).contains(&row) {
+                reel[row - 1].clone()
+            } else {
+                "     ".to_string()
+            }
+        };
+        // the font's `#` is ink and `.` is paper: solid blocks read as letters here
+        let mid = word
+            .iter()
+            .map(|g| g[row].replace('#', "█").replace('.', " "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(Line::from(vec![
+            Span::styled(side(&left), Style::new().fg(rat(t.muted))),
+            Span::raw("    "),
+            Span::styled(mid, Style::new().fg(rat(t.accent)).add_modifier(Modifier::BOLD)),
+            Span::raw("    "),
+            Span::styled(side(&right), Style::new().fg(rat(t.muted))),
+        ]));
+    }
+    let width = area.width as usize;
+    let strip = "=[o]".repeat(width / 4 + 2);
+    let tape: String = strip.chars().skip(step % 4).take(width).collect();
+    lines.push(Line::from(Span::styled(tape, Style::new().fg(rat(t.muted)))));
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), area);
+}
+
 fn draw(f: &mut Frame, app: &mut App) {
     // The report covers the picker whole rather than sharing it: an error is
     // paragraphs, and a listing is rows.
@@ -2793,6 +3365,12 @@ fn draw(f: &mut Frame, app: &mut App) {
     opts.push(onoff(&t, t!("picker.toggle.gpubrowser"), "W", app.gpu_browser));
     opts.push(onoff(&t, t!("picker.toggle.raisewindow"), "H", app.raise_window));
     opts.push(onoff(&t, t!("picker.toggle.batchcrop"), "J", app.batch_crop));
+    // review opens existing scripts and starts no batch, so only the selection
+    // count from the first row is kept there
+    if app.review {
+        opts.truncate(1);
+        opts.push(onoff(&t, t!("picker.toggle.usecache"), "U", app.review_cache));
+    }
     let opt_rows = pack_lines(opts, "   ", area.width, FOOT_MAX_ROWS);
 
     // The link key is advertised only when yt-dlp is installed: an offer the app
@@ -2800,7 +3378,50 @@ fn draw(f: &mut Frame, app: &mut App) {
     // The G key is offered only where there is somewhere to go: with one
     // catalog installed, a language key would cycle between English and
     // English. Adding a file to `languages/` is what turns it on.
-    let mut entries: Vec<(&str, &str)> = if app.url.is_some() {
+    let mut entries: Vec<(&str, &str)> = if app.keep_prompt.is_some() || app.hand_prompt.is_some() {
+        vec![
+            (t!("key.updown"), t!("picker.act.move")),
+            (t!("key.enter"), t!("picker.act.start")),
+            (t!("key.esc"), t!("picker.act.cancel")),
+        ]
+    } else if let Some(u) = app.undo.as_ref() {
+        if u.done {
+            vec![(t!("batch.key.any"), t!("batch.act.close"))]
+        } else {
+            vec![
+                (t!("key.enter"), t!("undo.act.run")),
+                (t!("key.esc"), t!("batch.act.back")),
+            ]
+        }
+    } else if let Some(b) = app.batch.as_ref() {
+        match b.phase {
+            BatchPhase::Cache => vec![
+                (t!("key.enter"), t!("batch.act.usecache")),
+                (t!("key.esc"), t!("batch.act.back")),
+            ],
+            BatchPhase::Pick => vec![
+                (t!("key.updown"), t!("picker.act.move")),
+                (t!("key.enter"), t!("batch.act.pick")),
+                (t!("key.esc"), t!("picker.act.cancel")),
+            ],
+            BatchPhase::Output => vec![
+                (t!("key.updown"), t!("picker.act.move")),
+                (t!("key.enter"), t!("batch.act.output")),
+                (t!("key.esc"), t!("batch.act.back")),
+            ],
+            BatchPhase::Confirm => {
+                let mut v = vec![(t!("key.enter"), t!("batch.act.continue")), ("D", t!("batch.act.dryrun"))];
+                v.push((t!("key.esc"), t!("batch.act.back")));
+                v
+            }
+            BatchPhase::Preview => vec![
+                (t!("key.enter"), t!("batch.act.realrun")),
+                (t!("key.esc"), t!("batch.act.back")),
+            ],
+            BatchPhase::Running => vec![("S", t!("batch.act.stop"))],
+            BatchPhase::Done => vec![(t!("batch.key.any"), t!("batch.act.close"))],
+        }
+    } else if app.url.is_some() {
         vec![
             (t!("key.pasteortype"), t!("picker.act.alink")),
             (t!("key.enter"), t!("picker.act.fetch")),
@@ -2817,6 +3438,14 @@ fn draw(f: &mut Frame, app: &mut App) {
         ]
     } else {
         let mut v = vec![
+            (
+                "Tab",
+                if app.review {
+                    t!("picker.act.create")
+                } else {
+                    t!("picker.act.review")
+                },
+            ),
             (t!("key.updown"), t!("picker.act.move")),
             (t!("key.enter"), t!("picker.act.open")),
             (t!("key.space"), t!("picker.act.select")),
@@ -2833,6 +3462,15 @@ fn draw(f: &mut Frame, app: &mut App) {
         if crate::dl::available() {
             v.push(("L", t!("picker.act.pastelink")));
         }
+        if app.review {
+            v.retain(|(k, _)| !REVIEW_OFF.iter().any(|c| k.eq_ignore_ascii_case(&c.to_string())));
+            v.push(("U", t!("picker.act.usecache")));
+            v.push(("B", t!("batch.act.convert")));
+            v.push(("Z", t!("undo.act.open")));
+            if let Some(e) = v.iter_mut().find(|(k, _)| *k == t!("key.enter")) {
+                e.1 = t!("picker.act.opensingle");
+            }
+        }
         v.extend([
             ("/", t!("picker.act.filter")),
             ("R", t!("picker.act.refresh")),
@@ -2848,16 +3486,37 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
         v.extend([
             (t!("key.left"), t!("picker.act.back")),
-            ("S", t!("picker.act.start")),
+            (
+                "S",
+                if app.review {
+                    t!("picker.act.openselected")
+                } else {
+                    t!("picker.act.start")
+                },
+            ),
             ("Q", t!("picker.act.quit")),
         ]);
         v
     };
     entries.shrink_to_fit();
-    let help_rows = pack_lines(help_items(&t, &entries), "  ", area.width, FOOT_MAX_ROWS);
+    let opp = crate::theme::theme_of(crate::theme::opposite(crate::theme::active()));
+    let legend = if app.review {
+        review_help_items(&opp, &entries)
+    } else {
+        tab_help_items(&t, &opp, &entries)
+    };
+    let help_rows = pack_lines(legend, "  ", area.width, FOOT_MAX_ROWS);
 
+    let tall = app.review && area.height >= 20;
+    let header_rows = if tall {
+        REVIEW_ART.lines().count() as u16 + 1
+    } else if app.review {
+        6
+    } else {
+        4
+    };
     let [logo_a, loc_a, list_a, status_a, opts_a, chrome_a, help_a] = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(header_rows),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(1),
@@ -2867,8 +3526,14 @@ fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(area);
 
-    f.render_widget(Paragraph::new(goblin_logo(&t, area.width)), logo_a);
-    draw_corner_goblin(f, logo_a, &t);
+    if app.review && tall {
+        draw_review_art(f, logo_a, &t, app.started.elapsed().as_millis());
+    } else if app.review {
+        draw_review_compact(f, logo_a, &t, app.started.elapsed().as_millis());
+    } else {
+        f.render_widget(Paragraph::new(goblin_logo(&t, area.width)), logo_a);
+        draw_corner_goblin(f, logo_a, &t);
+    }
 
     let loc = match &app.cur {
         Some(d) => d.display().to_string(),
@@ -2979,7 +3644,11 @@ fn draw(f: &mut Frame, app: &mut App) {
                     // at all -- the same as a video with no script, because the
                     // row that matters (hand work, in warn colour) is the one
                     // worth waiting a frame to be sure of.
-                    let kind = kinds.get(&p.with_extension("funscript")).copied();
+                    // a batch's converted file wins over the original's own tag
+                    let kind = kinds
+                        .get(&p.with_extension("converted"))
+                        .copied()
+                        .or_else(|| kinds.get(&p.with_extension("funscript")).copied());
                     let sel = app.selected.contains(p);
                     let mark = if sel { "[x]" } else { "[ ]" };
                     let name_style = if sel {
@@ -3006,15 +3675,35 @@ fn draw(f: &mut Frame, app: &mut App) {
                             Style::new().fg(rat(t.accent)),
                         ));
                     }
-                    if let Some(k) = kind {
-                        chips.push(Span::styled(
-                            format!("[{}]", k.label()),
-                            match k {
-                                ScriptKind::Hand => Style::new().fg(rat(t.warn)).bold(),
-                                _ => Style::new().fg(rat(t.muted)),
-                            },
-                        ));
-                    }
+                    // the condition sits on the right, just left of the length: the
+                    // one chip that says what a script went through
+                    // a converted script shows what it started as, then the converted
+                    // mark: [ai] [converted], or [hand] [converted, no backup]
+                    let converted = matches!(
+                        kind,
+                        Some(ScriptKind::Converted | ScriptKind::ConvertedNoBackup)
+                    );
+                    let base = if converted {
+                        kinds.get(&p.with_extension("base")).copied()
+                    } else {
+                        None
+                    };
+                    let kind_chips: Vec<Span> = base
+                        .into_iter()
+                        .chain(kind)
+                        .map(|k| {
+                            Span::styled(
+                                format!("[{}]", k.label()),
+                                match k {
+                                    ScriptKind::Hand => Style::new().fg(rat(t.warn)).bold(),
+                                    ScriptKind::Converted => Style::new().fg(rat(t.ok)).bold(),
+                                    ScriptKind::ConvertedNoBackup => Style::new().fg(rat(t.bad)).bold(),
+                                    _ => Style::new().fg(rat(t.muted)),
+                                },
+                            )
+                        })
+                        .collect();
+                    let kind_w: usize = kind_chips.iter().map(|s| cols(&s.content) + 2).sum();
                     // The duration ends the row at a fixed column, so a folder's
                     // lengths compare down the list instead of zig-zagging after
                     // whatever each name happens to measure. The name is what
@@ -3024,18 +3713,22 @@ fn draw(f: &mut Frame, app: &mut App) {
                     // " [x] " + chips + a two-space gap + the duration + one
                     // column left unwritten, so the row never touches the edge
                     let row = (list_a.width as usize).saturating_sub(1);
-                    let fixed = 5 + chips_w + 2 + cols(&dur);
+                    let fixed = 5 + chips_w + kind_w + 2 + cols(&dur);
                     let name = elide(
                         &p.file_name().unwrap_or_default().to_string_lossy(),
                         row.saturating_sub(fixed),
                     );
-                    let pad = row.saturating_sub(5 + cols(&name) + chips_w + cols(&dur));
+                    let pad = row.saturating_sub(5 + cols(&name) + chips_w + kind_w + cols(&dur));
                     let mut spans = vec![Span::styled(format!(" {mark} {name}"), name_style)];
                     for c in chips {
                         spans.push(Span::raw("  "));
                         spans.push(c);
                     }
                     spans.push(Span::raw(" ".repeat(pad)));
+                    for c in kind_chips {
+                        spans.push(c);
+                        spans.push(Span::raw("  "));
+                    }
                     spans.push(Span::styled(dur, Style::new().fg(rat(t.muted))));
                     ListItem::new(Line::from(spans))
                 }
@@ -3095,6 +3788,191 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(chrome_strip(&t), chrome_a);
 
     f.render_widget(Paragraph::new(help_rows), help_a);
+
+    // a batch covers the listing: its own panel goes over the same rows
+    if let Some(b) = app.batch.as_mut() {
+        if b.phase == BatchPhase::Running && b.done.load(Ordering::Relaxed) {
+            b.phase = BatchPhase::Done;
+        }
+    }
+    if let Some(b) = app.batch.as_ref() {
+        draw_batch_panel(f, list_a, b, &t);
+    }
+    if let Some(u) = app.undo.as_ref() {
+        draw_undo_panel(f, list_a, u, &t);
+    }
+    if let Some(c) = app.keep_prompt {
+        draw_keep_panel(f, list_a, c, &t);
+    }
+    if let Some(c) = app.hand_prompt {
+        let conflicts = app.hand_list();
+        draw_hand_panel(f, list_a, c, &conflicts, app.review, &t);
+    }
+}
+
+/// The undo panel: what undoing the newest batch would do, then what it did.
+fn draw_undo_panel(f: &mut Frame, area: Rect, u: &UndoView, t: &Theme) {
+    use ratatui::widgets::Clear;
+    let accent = Style::new().fg(rat(t.accent)).add_modifier(Modifier::BOLD);
+    let muted = Style::new().fg(rat(t.muted));
+    let head = if u.done { t!("undo.done") } else { t!("undo.title") };
+    let mut lines = vec![Line::from(Span::styled(head, accent))];
+    lines.push(Line::from(Span::styled(
+        u.manifest.file_name().unwrap_or_default().to_string_lossy().to_string(),
+        muted,
+    )));
+    let room = (area.height as usize).saturating_sub(2);
+    for row in u.lines.iter().take(room) {
+        let style = if row.starts_with("cannot") {
+            Style::new().fg(rat(t.bad))
+        } else {
+            Style::new()
+        };
+        lines.push(Line::from(Span::styled(row.clone(), style)));
+    }
+    f.render_widget(Clear, area);
+    // a line too long for the panel wraps onto the next row, rather than running off it
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+/// The batch's panel: the model list, the confirmation, or the lines each video
+/// reported, newest at the bottom when they do not all fit.
+fn draw_batch_panel(f: &mut Frame, area: Rect, b: &Batch, t: &Theme) {
+    use ratatui::widgets::Clear;
+    let accent = Style::new().fg(rat(t.accent)).add_modifier(Modifier::BOLD);
+    let muted = Style::new().fg(rat(t.muted));
+    let n = b.ids.len().to_string();
+    let mut lines: Vec<Line> = Vec::new();
+    match b.phase {
+        BatchPhase::Cache => {
+            lines.push(Line::from(Span::styled(t!("batch.cache.title"), accent)));
+            lines.push(Line::from(Span::styled(t!("batch.cache.hint"), muted)));
+            lines.push(Line::from(Span::styled(
+                format!("> {}_", b.cache_input),
+                Style::new().add_modifier(Modifier::BOLD),
+            )));
+            if let Some(e) = &b.cache_err {
+                lines.push(Line::from(Span::styled(
+                    e.clone(),
+                    Style::new().fg(rat(t.bad)),
+                )));
+            }
+        }
+        BatchPhase::Pick => {
+            lines.push(Line::from(Span::styled(t!("batch.pick.title", n = n), accent)));
+            match &*b.models.lock().unwrap() {
+                None => lines.push(Line::from(Span::styled(t!("batch.pick.loading"), muted))),
+                Some(Err(e)) => lines.push(Line::from(Span::styled(
+                    t!("batch.pick.failed", err = e.as_str()),
+                    muted,
+                ))),
+                Some(Ok(list)) => {
+                    for (i, m) in list.iter().enumerate() {
+                        let style = if i == b.cursor {
+                            Style::new().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::new()
+                        };
+                        lines.push(Line::from(Span::styled(format!("  {m}"), style)));
+                    }
+                }
+            }
+        }
+        BatchPhase::Output => {
+            let model = b.model.as_deref().unwrap_or("");
+            lines.push(Line::from(Span::styled(t!("batch.output.title"), accent)));
+            let choices: [(String, Style); OUTPUT_CHOICES] = [
+                (t!("batch.output.beside", model = model), Style::new()),
+                (t!("batch.output.replace").to_string(), Style::new()),
+                (
+                    t!("batch.output.nobackup").to_string(),
+                    Style::new().fg(rat(t.bad)).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            for (i, (text, base)) in choices.into_iter().enumerate() {
+                let style = if i == b.output_cursor {
+                    base.add_modifier(Modifier::REVERSED)
+                } else {
+                    base
+                };
+                lines.push(Line::from(Span::styled(format!("  {text}"), style)));
+            }
+            lines.push(Line::from(Span::styled(
+                t!("batch.warn.backup"),
+                Style::new().fg(rat(t.warn)).add_modifier(Modifier::BOLD),
+            )));
+        }
+        BatchPhase::Confirm => {
+            let model = b.model.as_deref().unwrap_or("");
+            lines.push(Line::from(Span::styled(
+                t!("batch.confirm.title", n = n, model = model),
+                accent,
+            )));
+            match b.output_cursor {
+                0 => lines.push(Line::from(Span::styled(t!("batch.warn.beside"), muted))),
+                1 => lines.push(Line::from(Span::styled(
+                    t!("batch.warn.bak"),
+                    Style::new().fg(rat(t.warn)).add_modifier(Modifier::BOLD),
+                ))),
+                _ => lines.push(Line::from(Span::styled(
+                    t!("batch.warn.nobackup"),
+                    Style::new().fg(rat(t.bad)).add_modifier(Modifier::BOLD),
+                ))),
+            }
+            lines.push(Line::from(Span::styled(
+                t!("batch.warn.backup"),
+                Style::new().fg(rat(t.warn)).add_modifier(Modifier::BOLD),
+            )));
+            if b.outside > 0 {
+                lines.push(Line::from(Span::styled(
+                    t!("batch.confirm.outside", n = b.outside.to_string()),
+                    muted,
+                )));
+            }
+        }
+        BatchPhase::Preview => {
+            let mut rows = b.preview.iter();
+            if let Some(summary) = rows.next() {
+                lines.push(Line::from(Span::styled(summary.clone(), accent)));
+            }
+            let room = (area.height as usize).saturating_sub(1);
+            for row in rows.take(room) {
+                lines.push(Line::from(Span::raw(row.clone())));
+            }
+        }
+        BatchPhase::Running | BatchPhase::Done => {
+            let finished = b.lines.lock().unwrap().len();
+            let total = b.ids.len();
+            let head = if b.phase == BatchPhase::Running && b.stop.load(Ordering::Relaxed) {
+                t!("batch.stopping").to_string()
+            } else if b.phase == BatchPhase::Running {
+                let secs = b.started.elapsed().as_secs();
+                let eta = if finished > 0 {
+                    clock(secs * (total.saturating_sub(finished)) as u64 / finished as u64)
+                } else {
+                    "--".to_string()
+                };
+                t!(
+                    "batch.progress",
+                    done = finished.to_string(),
+                    total = total.to_string(),
+                    elapsed = clock(secs),
+                    eta = eta
+                )
+            } else {
+                t!("batch.done").to_string()
+            };
+            lines.push(Line::from(Span::styled(head, accent)));
+            let all = b.lines.lock().unwrap();
+            let room = (area.height as usize).saturating_sub(1);
+            for line in all.iter().skip(all.len().saturating_sub(room)) {
+                lines.push(Line::from(Span::raw(line.clone())));
+            }
+        }
+    }
+    f.render_widget(Clear, area);
+    // a line too long for the panel wraps onto the next row, rather than running off it
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn run(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<Option<Pick>> {
@@ -3130,7 +4008,594 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<Option<Pick
 
 /// One keypress, applied to the picker. `None` carries on; `Some` finishes --
 /// `Some(None)` is quit, `Some(Some(pick))` a batch the user started.
+/// The create-only keys: the batch settings that review has no use for. They are
+/// ignored in review rather than hidden, so a muscle-memory press does nothing.
+const REVIEW_OFF: &[char] = &['f', 'c', 'k', 'p', 'o', 'w', 'j', 'b', 'l'];
+
+impl App {
+    /// Open the given videos in the browser editor: one tab per folder, and the
+    /// page moves only between these videos. The editor serves its folder's
+    /// videos in `library::scan` order, so a video's position in that scan is
+    /// the id the page asks for.
+    fn open_review_videos(&mut self, videos: &[PathBuf]) {
+        let mut groups: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        for v in videos {
+            if let (Some(dir), Some(name)) = (v.parent(), v.file_name()) {
+                groups
+                    .entry(dir.to_path_buf())
+                    .or_default()
+                    .push(name.to_string_lossy().to_string());
+            }
+        }
+        for (dir, names) in groups {
+            let entries = match crate::library::scan(&dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    self.status = Some(format!("{e:#}"));
+                    continue;
+                }
+            };
+            let mut ids: Vec<usize> = names
+                .iter()
+                .filter_map(|n| entries.iter().position(|e| &e.name == n))
+                .collect();
+            ids.sort_unstable();
+            let Some(&first) = ids.first() else {
+                self.status = Some(format!("{} is not a video the editor can open", names.join(", ")));
+                continue;
+            };
+            let Some(h) = self.review_server(&dir) else {
+                continue;
+            };
+            let set: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            crate::review::open_browser(&format!(
+                "{}edit?id={first}&set={}",
+                h.url,
+                set.join(",")
+            ));
+        }
+        crate::sound::play_click();
+    }
+    /// The editor server for `dir`, started if there is none for it yet. A
+    /// server stays with its folder: a video from another folder replaces it.
+    fn review_server(&mut self, dir: &Path) -> Option<&crate::library::Handle> {
+        let stale = match &self.review_lib {
+            Some((d, _)) => d.as_path() != dir,
+            None => true,
+        };
+        if stale {
+            let cache = self.review_cache.then(|| self.cache_root.clone());
+            match crate::library::spawn(dir, None, cache) {
+                Ok(h) => self.review_lib = Some((dir.to_path_buf(), h)),
+                Err(e) => {
+                    self.status = Some(format!("{e:#}"));
+                    return None;
+                }
+            }
+        }
+        self.review_lib.as_ref().map(|(_, h)| h)
+    }
+
+    /// B in review: the selected videos (or the cursor's) become a batch. The
+    /// batch works in one folder, the one the first of them is in.
+    fn start_batch(&mut self) {
+        let mut picked: Vec<PathBuf> = self.selected.iter().cloned().collect();
+        if picked.is_empty() {
+            picked.extend(self.cursor_video());
+        }
+        let Some(dir) = picked.first().and_then(|p| p.parent()).map(Path::to_path_buf) else {
+            self.status = Some(t!("batch.none").into());
+            return;
+        };
+        let here = |p: &PathBuf| p.parent() == Some(dir.as_path());
+        let outside = picked.iter().filter(|p| !here(p)).count();
+        let names: Vec<String> = picked
+            .iter()
+            .filter(|p| here(p))
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        let entries = match crate::library::scan(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                self.status = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        let mut ids: Vec<usize> = names
+            .iter()
+            .filter_map(|n| entries.iter().position(|e| &e.name == n))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            self.status = Some(t!("batch.none").into());
+            return;
+        }
+        self.batch = Some(Batch {
+            phase: BatchPhase::Cache,
+            dir,
+            cache_input: self.cache_root.display().to_string(),
+            cache_err: None,
+            state: None,
+            ids,
+            outside,
+            models: Arc::new(Mutex::new(None)),
+            cursor: 0,
+            model: None,
+            output_cursor: 0,
+            overwrite: false,
+            lines: Arc::new(Mutex::new(Vec::new())),
+            done: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            preview: Vec::new(),
+            started: Instant::now(),
+        });
+    }
+
+    /// The video under the cursor, if the cursor is on one.
+    fn cursor_video(&self) -> Option<PathBuf> {
+        match self.list.selected().and_then(|i| self.entries.get(i)) {
+            Some(Entry::File(f)) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
+    /// The selected videos whose script on disk is hand-made, which a draft would
+    /// skip unless overwrite is on. Asked about before the run starts.
+    fn hand_conflicts(&self) -> Vec<PathBuf> {
+        if self.force {
+            return Vec::new();
+        }
+        self.selected
+            .iter()
+            .filter(|v| {
+                let s = v.with_extension("funscript");
+                s.is_file() && crate::hand_protected(&s)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// S in review: every selected video, or the cursor's when none is selected.
+    fn open_review_selected(&mut self) {
+        let mut paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
+        if paths.is_empty() {
+            paths.extend(self.cursor_video());
+        }
+        if paths.is_empty() {
+            return;
+        }
+        self.start_review_open(paths);
+    }
+}
+
+/// The keys while the undo panel is up: Enter undoes, Esc closes, and after the
+/// undo any key closes.
+fn undo_key(app: &mut App, k: KeyEvent) {
+    let Some(done) = app.undo.as_ref().map(|u| u.done) else {
+        return;
+    };
+    if done {
+        app.undo = None;
+        app.forget_kinds();
+        return;
+    }
+    match k.code {
+        KeyCode::Esc => app.undo = None,
+        KeyCode::Enter => {
+            if let Some(u) = app.undo.as_mut() {
+                u.lines = match crate::library::undo_batch(&u.manifest) {
+                    Ok(lines) => lines,
+                    Err(e) => vec![format!("{e:#}")],
+                };
+                u.done = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The keys while a batch is up. It takes all of them, so nothing underneath fires.
+/// The cache root step: type the folder, Enter checks it and starts the editor
+/// server on it, Esc gives the batch up.
+fn batch_cache_key(app: &mut App, k: KeyEvent) {
+    match k.code {
+        KeyCode::Esc => app.batch = None,
+        KeyCode::Backspace => {
+            if let Some(b) = app.batch.as_mut() {
+                b.cache_input.pop();
+                b.cache_err = None;
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Some(b) = app.batch.as_mut() {
+                b.cache_input.push(c);
+                b.cache_err = None;
+            }
+        }
+        KeyCode::Enter => {
+            let Some((dir, root)) = app.batch.as_ref().map(|b| {
+                (b.dir.clone(), PathBuf::from(b.cache_input.trim().trim_matches('"')))
+            }) else {
+                return;
+            };
+            let root = match root.canonicalize() {
+                Ok(r) if r.is_dir() => r,
+                _ => {
+                    if let Some(b) = app.batch.as_mut() {
+                        b.cache_err = Some(t!("batch.cache.notfolder").into());
+                    }
+                    return;
+                }
+            };
+            match crate::library::spawn(&dir, None, Some(root)) {
+                Ok(h) => {
+                    let state = Arc::clone(&h.state);
+                    app.review_lib = Some((dir, h));
+                    let models = app.batch.as_ref().map(|b| Arc::clone(&b.models));
+                    if let Some(models) = models {
+                        let st = Arc::clone(&state);
+                        std::thread::spawn(move || {
+                            let r = crate::library::batch_models(&st).map_err(|e| format!("{e:#}"));
+                            *models.lock().unwrap() = Some(r);
+                        });
+                    }
+                    if let Some(b) = app.batch.as_mut() {
+                        b.state = Some(state);
+                        b.phase = BatchPhase::Pick;
+                    }
+                }
+                Err(e) => {
+                    if let Some(b) = app.batch.as_mut() {
+                        b.cache_err = Some(format!("{e:#}"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn batch_key(app: &mut App, k: KeyEvent) {
+    let Some(phase) = app.batch.as_ref().map(|b| b.phase) else {
+        return;
+    };
+    // D on the confirm step: estimate the run and list each video, writing nothing
+    if phase == BatchPhase::Confirm && matches!(k.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+        if let Some(b) = app.batch.as_mut() {
+            if let Some(state) = b.state.clone() {
+                let job = crate::library::BatchJob {
+                    ids: b.ids.clone(),
+                    model: b.model.clone().unwrap_or_default(),
+                    overwrite: b.overwrite,
+                    backup: b.output_cursor == 1,
+                };
+                let dry = crate::library::dry_run(&state, &job, &batch_log_path());
+                b.preview = std::iter::once(dry.summary).chain(dry.lines).collect();
+                b.phase = BatchPhase::Preview;
+            }
+        }
+        return;
+    }
+    // the preview: Enter starts the real run through the confirm step's own path,
+    // Esc goes back to the confirm step
+    if phase == BatchPhase::Preview {
+        match k.code {
+            KeyCode::Esc => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.phase = BatchPhase::Confirm;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.phase = BatchPhase::Confirm;
+                }
+                batch_key(app, k);
+            }
+            _ => {}
+        }
+        return;
+    }
+    match phase {
+        BatchPhase::Preview => {}
+        BatchPhase::Cache => batch_cache_key(app, k),
+        BatchPhase::Pick => {
+            let n = app
+                .batch
+                .as_ref()
+                .and_then(|b| match &*b.models.lock().unwrap() {
+                    Some(Ok(list)) => Some(list.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            match k.code {
+                KeyCode::Esc => app.batch = None,
+                KeyCode::Up => {
+                    if let Some(b) = app.batch.as_mut() {
+                        b.cursor = b.cursor.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down => {
+                    if let Some(b) = app.batch.as_mut() {
+                        if b.cursor + 1 < n {
+                            b.cursor += 1;
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(b) = app.batch.as_mut() {
+                        let chosen = match &*b.models.lock().unwrap() {
+                            Some(Ok(list)) => list.get(b.cursor).cloned(),
+                            _ => None,
+                        };
+                        if let Some(m) = chosen {
+                            b.model = Some(m);
+                            b.phase = BatchPhase::Output;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        BatchPhase::Output => match k.code {
+            KeyCode::Esc => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.phase = BatchPhase::Pick;
+                }
+            }
+            KeyCode::Up => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.output_cursor = b.output_cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.output_cursor = (b.output_cursor + 1).min(OUTPUT_CHOICES - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.overwrite = b.output_cursor != 0;
+                    b.phase = BatchPhase::Confirm;
+                }
+            }
+            _ => {}
+        },
+        BatchPhase::Confirm => match k.code {
+            KeyCode::Esc => {
+                if let Some(b) = app.batch.as_mut() {
+                    b.phase = BatchPhase::Output;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(b) = app.batch.as_mut() {
+                    let job = crate::library::BatchJob {
+                        ids: b.ids.clone(),
+                        model: b.model.clone().unwrap_or_default(),
+                        overwrite: b.overwrite,
+                        backup: b.output_cursor == 1,
+                    };
+                    let Some(state) = b.state.clone() else {
+                        return;
+                    };
+                    let (lines, done, stop) =
+                        (Arc::clone(&b.lines), Arc::clone(&b.done), Arc::clone(&b.stop));
+                    b.phase = BatchPhase::Running;
+                    b.started = Instant::now();
+                    std::thread::spawn(move || {
+                        crate::library::run_batch(&state, &job, &stop, &mut |shown, full| {
+                            append_batch_log(&full);
+                            lines.lock().unwrap().push(shown);
+                        });
+                        let note = format!(
+                            "log written to {} -- the stage times for every video are in it",
+                            batch_log_path().display()
+                        );
+                        append_batch_log(&note);
+                        lines.lock().unwrap().push(note);
+                        done.store(true, Ordering::Relaxed);
+                    });
+                }
+            }
+            _ => {}
+        },
+        // converting: the keys wait for it to finish
+        // a run finishes the video in hand when asked to stop, and no more start
+        BatchPhase::Running => {
+            if matches!(k.code, KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Esc) {
+                if let Some(b) = app.batch.as_ref() {
+                    b.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        BatchPhase::Done => {
+            app.batch = None;
+            app.forget_kinds();
+        }
+    }
+}
+
+/// The run's settings as the picker holds them now.
+fn start_pick(app: &App) -> Pick {
+    Pick {
+        videos: app.selected.iter().cloned().collect(),
+        force: app.force,
+        keep_cache: app.keep_cache,
+        backup_hand: false,
+        autocrop: app.autocrop,
+        crop_edit: app.crop_edit,
+        throttle: app.throttle.clone(),
+        auto_suggest: app.auto_suggest,
+        gpu_browser: app.gpu_browser,
+        raise_window: app.raise_window,
+        batch_crop: app.batch_crop,
+        dir: app.cur.clone(),
+        vr: app.vr_marks.intersection(&app.selected).cloned().collect(),
+    }
+}
+
+/// The keep prompt before a run: up and down choose, Enter starts with the
+/// choice (remembered for next time), Esc goes back to the listing.
+fn keep_key(app: &mut App, k: KeyEvent) -> Option<Option<Pick>> {
+    let cursor = app.keep_prompt?;
+    match k.code {
+        KeyCode::Esc => app.keep_prompt = None,
+        KeyCode::Up => app.keep_prompt = Some(cursor.saturating_sub(1)),
+        KeyCode::Down => app.keep_prompt = Some((cursor + 1).min(1)),
+        KeyCode::Enter => {
+            app.keep_cache = cursor == 0;
+            app.keep_prompt = None;
+            crate::sound::play_click();
+            if !app.hand_conflicts().is_empty() {
+                app.hand_prompt = Some(0);
+                return None;
+            }
+            return Some(Some(start_pick(app)));
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The hand-made prompt: in create, back up the hand-made scripts and draft, or
+/// cancel back to the list (overwrite, F, replaces them with no backup); in
+/// review, keep a copy of each and open the videos, or cancel.
+fn hand_key(app: &mut App, k: KeyEvent) -> Option<Option<Pick>> {
+    let cursor = app.hand_prompt?;
+    match k.code {
+        KeyCode::Esc => {
+            app.hand_prompt = None;
+            app.hand_pending.clear();
+        }
+        KeyCode::Up => app.hand_prompt = Some(cursor.saturating_sub(1)),
+        KeyCode::Down => app.hand_prompt = Some((cursor + 1).min(1)),
+        KeyCode::Enter => {
+            app.hand_prompt = None;
+            let pending = std::mem::take(&mut app.hand_pending);
+            if cursor != 0 {
+                return None;
+            }
+            crate::sound::play_click();
+            if app.review {
+                let (mut made, mut existing) = (0, 0);
+                for v in &pending {
+                    let s = v.with_extension("funscript");
+                    if !app.review_hand(v) {
+                        continue;
+                    }
+                    let bak = crate::library::hand_backup_path(&s);
+                    if bak.exists() {
+                        existing += 1;
+                    } else if std::fs::create_dir_all(bak.parent().unwrap_or(Path::new("."))).is_ok()
+                        && std::fs::copy(&s, &bak).is_ok()
+                    {
+                        made += 1;
+                    }
+                }
+                app.status = Some(
+                    t!(
+                        "review.hand.kept",
+                        made = made.to_string(),
+                        existing = existing.to_string(),
+                        dir = app.review_backup_dir(&pending)
+                    )
+                    .into(),
+                );
+                app.open_review_videos(&pending);
+                return None;
+            }
+            let mut pick = start_pick(app);
+            pick.backup_hand = true;
+            return Some(Some(pick));
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The hand-made prompt's panel: how many videos, where their backups go, and
+/// the choices.
+fn draw_hand_panel(f: &mut Frame, area: Rect, cursor: usize, conflicts: &[PathBuf], review: bool, t: &Theme) {
+    use ratatui::widgets::Clear;
+    let accent = Style::new().fg(rat(t.accent)).add_modifier(Modifier::BOLD);
+    let muted = Style::new().fg(rat(t.muted));
+    let n = conflicts.len().to_string();
+    let dir = conflicts
+        .first()
+        .and_then(|v| v.parent())
+        .map(|d| d.join("goblinscript-backups").display().to_string())
+        .unwrap_or_default();
+    let mut lines = if review {
+        vec![
+            Line::from(Span::styled(t!("hand.review.title", n = n.as_str()), accent)),
+            Line::from(Span::styled(t!("hand.review.explain"), muted)),
+            Line::from(Span::styled(t!("hand.review.where", dir = dir.as_str()), muted)),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(t!("hand.title", n = n.as_str()), accent)),
+            Line::from(Span::styled(t!("hand.explain"), muted)),
+            Line::from(Span::styled(t!("hand.where", dir = dir.as_str()), muted)),
+        ]
+    };
+    let choices = if review {
+        [t!("hand.review.backup.name"), t!("hand.cancel.name")]
+    } else {
+        [t!("hand.backup.name"), t!("hand.cancel.name")]
+    };
+    for (i, name) in choices.into_iter().enumerate() {
+        let style = if i == cursor {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        lines.push(Line::from(Span::styled(format!("  {name}"), style)));
+    }
+    lines.push(Line::from(Span::styled(t!("hand.hint"), muted)));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+/// The keep prompt's panel: both choices, each with what it gains and costs.
+fn draw_keep_panel(f: &mut Frame, area: Rect, cursor: usize, t: &Theme) {
+    use ratatui::widgets::Clear;
+    let accent = Style::new().fg(rat(t.accent)).add_modifier(Modifier::BOLD);
+    let muted = Style::new().fg(rat(t.muted));
+    let mut lines = vec![Line::from(Span::styled(t!("keep.title"), accent))];
+    for (i, (name, detail)) in [
+        (t!("keep.keep.name"), t!("keep.keep.detail")),
+        (t!("keep.delete.name"), t!("keep.delete.detail")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let style = if i == cursor {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        lines.push(Line::from(Span::styled(format!("  {name}"), style)));
+        lines.push(Line::from(Span::styled(format!("      {detail}"), muted)));
+    }
+    lines.push(Line::from(Span::styled(t!("keep.hint"), muted)));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
 fn on_key(app: &mut App, k: KeyEvent) -> Option<Option<Pick>> {
+    if app.undo.is_some() {
+        undo_key(app, k);
+        return None;
+    }
+    if app.keep_prompt.is_some() {
+        return keep_key(app, k);
+    }
+    if app.hand_prompt.is_some() {
+        return hand_key(app, k);
+    }
+    if app.batch.is_some() {
+        batch_key(app, k);
+        return None;
+    }
     // The failure report covers the picker, so it takes the keyboard with it.
     // Anything that is not about reading it closes it -- including Q, which
     // here means "done reading", not "quit the session": the user is looking
@@ -3223,10 +4688,63 @@ fn on_key(app: &mut App, k: KeyEvent) -> Option<Option<Pick>> {
         }
         return None;
     }
+    // Review shares the picker's keys and changes three of them: Tab goes back
+    // to create, Enter opens a video (a folder still opens as usual), S opens
+    // the selection, and the create-only settings are ignored.
+    if app.review {
+        match k.code {
+            KeyCode::Tab => {
+                app.review = false;
+                app.status = None;
+                return None;
+            }
+            KeyCode::Enter => {
+                match app.cursor_video() {
+                    Some(f) => app.start_review_open(vec![f]),
+                    None => app.activate(),
+                }
+                return None;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                app.open_review_selected();
+                return None;
+            }
+            // R still re-reads the folder below; it also drops the editor's
+            // server, so the next open lists what is on disk now
+            KeyCode::Char('r') | KeyCode::Char('R') => app.review_lib = None,
+            // the editor server is started with its cache choice, so a change
+            // of it means a new server on the next open
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                app.review_cache = !app.review_cache;
+                app.review_lib = None;
+                return None;
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                app.start_batch();
+                return None;
+            }
+            KeyCode::Char('z') | KeyCode::Char('Z') => {
+                match crate::library::latest_manifest() {
+                    Some(manifest) => {
+                        let lines = crate::library::undo_preview(&manifest);
+                        app.undo = Some(UndoView { manifest, lines, done: false });
+                    }
+                    None => app.status = Some(t!("undo.none").into()),
+                }
+                return None;
+            }
+            KeyCode::Char(c) if REVIEW_OFF.contains(&c.to_ascii_lowercase()) => return None,
+            _ => {}
+        }
+    }
     match k.code {
         // Q is the only way out. Esc is the key a user hits to back out of
         // whatever they just started -- binding it to "quit the app" turns
         // a reflex into a lost session, so here it only drops the filter.
+        KeyCode::Tab => {
+            app.review = true;
+            app.status = None;
+        }
         KeyCode::Char('q') | KeyCode::Char('Q') => return Some(None),
         // Esc reaches for the most recent thing started: a fetch, then a
         // filter. The part-file stays, so pasting the link again resumes it.
@@ -3254,21 +4772,8 @@ fn on_key(app: &mut App, k: KeyEvent) -> Option<Option<Pick>> {
         }
         KeyCode::Char('s') | KeyCode::Char('S') if !app.selected.is_empty() => {
             crate::sound::play_click();
-            return Some(Some(Pick {
-                videos: app.selected.iter().cloned().collect(),
-                force: app.force,
-                autocrop: app.autocrop,
-                crop_edit: app.crop_edit,
-                throttle: app.throttle.clone(),
-                auto_suggest: app.auto_suggest,
-                gpu_browser: app.gpu_browser,
-                raise_window: app.raise_window,
-                batch_crop: app.batch_crop,
-                dir: app.cur.clone(),
-                // only the marks that are in this batch: a mark left on a
-                // video the user did not start is not an instruction
-                vr: app.vr_marks.intersection(&app.selected).cloned().collect(),
-            }));
+            app.keep_prompt = Some(if app.keep_cache { 0 } else { 1 });
+            return None;
         }
         // The detector reads most VR sources, and the aiming page has K for
         // the ones it calls VR wrongly. B is the other direction: this one IS
@@ -3371,7 +4876,7 @@ fn on_key(app: &mut App, k: KeyEvent) -> Option<Option<Pick>> {
         // written next door. R (or F5, the habit every file browser trains)
         // re-lists it in place.
         KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::F(5) => {
-            app.reload();
+            app.forget_kinds();
             crate::sound::play_click();
         }
         KeyCode::Char('e') | KeyCode::Char('E') => {
@@ -3425,12 +4930,15 @@ pub fn pick(
     report: Report,
     dl_dir: Option<PathBuf>,
     dl_args: Vec<String>,
+    cache_root: PathBuf,
+    keep_cache: bool,
 ) -> Result<Option<Pick>> {
     let mut term = ratatui::init();
     let mut app = App::new(
         force, autocrop, crop_edit, throttle, auto_suggest, gpu_browser, raise_window, batch_crop,
-        start, report, dl_dir, dl_args,
+        start, report, dl_dir, dl_args, cache_root,
     );
+    app.keep_cache = keep_cache;
     let r = run(&mut term, &mut app);
     // The pools outlive the screen otherwise, and the batch about to run wants
     // the disk (and, for a probe, the process table) to itself.

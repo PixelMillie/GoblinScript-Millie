@@ -1,4 +1,4 @@
-//! The browser review: a loopback-only HTTP server baked into the exe, so the
+﻿//! The browser review: a loopback-only HTTP server baked into the exe, so the
 //! post-draft review needs no external player. The page (embedded, one file,
 //! no external requests) plays the video with the scripted motion overlaid as
 //! a simulator, and exposes the style knobs; a change POSTs back here, the
@@ -660,7 +660,7 @@ impl Work {
 /// existed anywhere in the code, so the parked window never asked where to go
 /// next and every batch after it opened a window of its own. A fossil is
 /// ignored, loudly, once.
-fn page_html() -> String {
+pub(crate) fn page_html() -> String {
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.to_path_buf()))
@@ -1409,7 +1409,7 @@ fn conf_json(c: &Clip, conf: &[f64]) -> serde_json::Value {
 /// the clip's own, `compare` absent keeps it and `null` clears it. A name the
 /// clip does not offer is refused. A script switched onto the model it was
 /// compared with compares with nothing: the two lines would be one.
-fn parse_choice(body: &str, clip: &Clip, base: &Choice) -> Result<Choice> {
+pub(crate) fn parse_choice(body: &str, clip: &Clip, base: &Choice) -> Result<Choice> {
     #[derive(serde::Deserialize)]
     struct Msg {
         #[serde(default)]
@@ -1901,8 +1901,13 @@ pub(crate) fn open_browser(url: &str) {
     if crate::settings::Settings::load().gpu_browser && open_browser_gpu(url) {
         return;
     }
+    // Not `cmd /C start`: cmd reads the `&` in a query string as a command
+    // separator and hands the browser only the part before it. rundll32 takes
+    // the URL as one argument, `&` and all.
     #[cfg(windows)]
-    let r = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let r = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
     #[cfg(not(windows))]
     let r = std::process::Command::new("xdg-open").arg(url).spawn();
     let _ = r;
@@ -2966,3 +2971,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

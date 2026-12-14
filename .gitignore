@@ -35,3 +35,13 @@ cuda-libs*/
 # `bundle*/` above only matches the DIRECTORY, so these zips sat untracked
 # forever -- 447 MB of them, never meant for git.
 *.zip
+
+# Test videos, scripts and caches kept beside the tree for testing -- never part of the repo.
+Ignore/
+
+# Microsoft's ONNX Runtime providers (~500 MB), copied beside the CUDA exe by build.bat.
+ort-libs*/
+
+# Visual Studio's per-machine folder, and the author's own art file (the build uses src\review_art.txt).
+.vs/
+ascii.txt

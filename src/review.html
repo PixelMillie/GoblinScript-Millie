@@ -132,6 +132,14 @@
               color: var(--hi-bright); background: rgba(0,0,0,.7);
               border: 1px solid var(--edge); text-shadow: 0 0 4px #000; }
   .hidden { display: none; }
+  /* the library's busy mark: shown while the page waits on the server */
+  .spin { display: inline-block; width: 11px; height: 11px; margin-left: 6px; vertical-align: middle;
+    border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+    animation: spin .8s linear infinite; }
+  .spin.hidden { display: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* the swap button, while the comparison is the original: plainly not a swap */
+  #cmpSwap.orig-cmp { background: #000 !important; color: #555 !important; border-color: #000 !important; opacity: 1 !important; }
   /* full-clip scrub timeline: the whole duration at a glance (the confidence
      band), click or drag anywhere to seek. The strip below is the +-15 s detail.
      flex: 0 0 auto keeps them at their set heights so only the stage shrinks,
@@ -399,6 +407,8 @@
   .cropbar { width: 22px; height: 6px; border: 1px solid var(--edge); background: #7cb342; }
   .confbar { width: 72px; height: 8px; border-radius: 0; border: 1px solid var(--edge);
              background: linear-gradient(90deg, rgba(var(--cool),.12), rgba(var(--cool),.85)); }
+  /* a button the page cannot use right now reads as unavailable, not as a button */
+  #libbar button:disabled { opacity: .38; cursor: default; }
   #closed { margin: auto; text-align: center; padding: 80px 20px; color: var(--ink-soft); font-size: 16px; }
 
   /* ---- drawer: the spanning bench ----
@@ -751,6 +761,25 @@
             title="fold the workbench away and give the frame the whole window">◧ <span
             data-t="page.workbench">workbench</span></button>
   </header>
+  <div id="libbar" class="hidden" style="display:none;gap:8px;align-items:center;padding:8px 14px;background:var(--panel);border-bottom:2px solid var(--edge);font:12px var(--chrome);color:var(--ink-soft);flex-wrap:wrap">
+    <b style="color:var(--hi-bright)">LIBRARY</b>
+    <span id="libName"></span>
+    <span id="libPath" style="opacity:.8"></span>
+    <span id="libDirty" class="hidden" style="color:#ef9a9a">unsaved changes</span>
+    <span style="flex:1"></span>
+    <button type="button" id="libPrev">Prev</button>
+    <button type="button" id="libNext">Next</button>
+    <button type="button" id="libRevert">Revert</button>
+    <button type="button" id="libSave">Save</button>
+    <button type="button" id="libSaveAs">Save As</button>
+    <input type="text" id="libCache" placeholder="cache root (the folder with the per-video caches)" style="min-width:260px;font:12px var(--chrome)">
+    <button type="button" id="libAttach">Attach cache</button>
+    <button type="button" id="libDraft" title="Runs create mode on this one video in the background and keeps its cache in the local cache folder, so restyle works here.">draft this video</button>
+    <span id="libSaveHint" class="hidden" style="opacity:.85">save the file first, then restyle</span>
+    <label id="libRestyleLbl" title="Loads the model bundle and re-runs only the cached-latents head pass. Never transcodes, detects crops, or encodes. Results stay in memory until Save / Save As."><input type="checkbox" id="libRestyle" disabled> restyle from cache</label>
+    <span id="libStatus" style="opacity:.85"></span>
+    <span id="libSpin" class="spin hidden" aria-hidden="true"></span>
+  </div>
 
   <div id="shell">
     <button id="drawerGrip" type="button" data-t-title="page.spans.grip"
@@ -1313,7 +1342,9 @@ function T(key, args) {
 }
 async function fetchLang() {
   try {
-    const r = await (await fetch('/lang')).json();
+    const res = await fetch('/lang');
+    if (!res.ok) { applyLang(); return; }
+    const r = await res.json();
     L = r.strings || {};
     document.documentElement.lang = r.code || 'en-US';
   } catch (e) { /* the markup's own English stands */ }
@@ -1356,6 +1387,12 @@ function applyLang() {
   document.title = T('page.title');
 }
 const vid = $('vid'), strip = $('strip'), sctx = strip.getContext('2d');
+// the video can take a while to start when the server has to make a browser copy
+// (the video preloads its metadata only, so "canplay" may never come: the
+// metadata is what it waits for)
+vid.addEventListener('loadstart', () => { if (libraryMode) libBusy(true); });
+vid.addEventListener('loadedmetadata', () => libBusy(false));
+vid.addEventListener('error', () => libBusy(false));
 const timeline = $('timeline'), tlctx = timeline.getContext('2d');
 
 let state = null;     // /state payload
@@ -1450,10 +1487,14 @@ function applyTheme(t) {
 
 // ---- data ----------------------------------------------------------------
 async function fetchState() {
-  state = await (await fetch('/state')).json();
+  const url = new URL(location.href);
+  const libId = url.searchParams.get('id');
+  const stUrl = (libId != null && location.pathname === '/edit') ? ('/api/state?id=' + encodeURIComponent(libId)) : '/state';
+  state = await (await fetch(stUrl)).json();
   noteBoot(state.boot);
   syncIntensityLimits();
   applyTheme(state.theme);
+  setupLibraryMode();
   renderTabs();
   invalidate();   // a new state is a new picture, and no gesture follows it
 }
@@ -1498,9 +1539,212 @@ function syncIntensityLimits() {
   if (unlock < BASE_MAX) unlock = BASE_MAX;
   syncUnlockUI();
 }
+let libraryMode = false;
+let libraryDirty = false;
+let libraryOriginalActions = null;
+let libraryOriginalMeta = null;
+// the metadata of the script on the page now (a restyle carries its own filler
+// and rarity readouts); Save writes this, so the file matches what is shown
+let libraryMeta = null;
+let libraryCurrentScriptPath = null;
+let libraryDrafts = [];
+let libraryActiveDraftPath = null;
+function setLibraryDirty(v) {
+  libraryDirty = !!v;
+  const el = $('libDirty');
+  if (el) el.classList.toggle('hidden', !libraryDirty);
+}
+function setupLibraryMode() {
+  libraryMode = !!(state && state.mode === 'library');
+  const bar = $('libbar');
+  if (bar) { bar.classList.toggle('hidden', !libraryMode); bar.style.display = libraryMode ? 'flex' : 'none'; }
+  if (!libraryMode) return;
+  libraryCurrentScriptPath = state.script_path || null;
+  libraryDrafts = Array.isArray(state.drafts) ? state.drafts : [];
+  $('libName').textContent = state.entry_name || '';
+  $('libPath').textContent = (state.entry_rel || '') + (libraryCurrentScriptPath ? '  |  ' + libraryCurrentScriptPath : '  |  no script');
+  $('libPrev').disabled = libNeighbour(-1) == null;
+  $('libNext').disabled = libNeighbour(1) == null;
+  $('libStatus').textContent = state.cache_status || 'Library mode: existing files only (no inference/transcode/crop/generation)';
+  if (state.cache_dir) $('libCache').value = state.cache_dir;
+  $('libRestyle').checked = !!state.restyle;
+  $('libRestyle').disabled = !state.cache_dir;
+  updateRestyleHint();
+  // Hide/disable regeneration-heavy controls in library mode (no pipeline/tracks).
+  for (const id of ['cmpPin','swapApply','draftReset','confApply','confSuggest','confReset','spanFromConf','confGuard']) {
+    const el = $(id); if (!el) continue;
+    el.disabled = true; el.title = 'Disabled in Library mode (would require regeneration/inference)';
+  }
+  // Keep compare selector usable for file-backed draft comparison.
+  $('cmpcap')?.classList.remove('hidden');
+  renderLibraryDrafts();
+}
+function renderLibraryDrafts() {
+  if (!libraryMode) return;
+  const sel = $('cmpSel');
+  if (!sel) return;
+  sel.innerHTML = '';
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = '(no compare draft)';
+  sel.appendChild(none);
+  for (const d of libraryDrafts) {
+    const o = document.createElement('option');
+    o.value = d.original ? 'file:' + d.path : d.path;
+    o.textContent = d.name + (d.path === libraryCurrentScriptPath ? ' (current)' : '');
+    sel.appendChild(o);
+  }
+  sel.disabled = libraryDrafts.length === 0;
+  sel.title = libraryDrafts.length ? 'Compare against another existing script file' : 'No sibling scripts found';
+  const model = $('model');
+  if (model && !state.restyle) {
+    model.innerHTML = '';
+    const o = document.createElement('option');
+    o.value = libraryCurrentScriptPath || '(library file)';
+    o.textContent = libraryCurrentScriptPath ? ('Script: ' + (libraryCurrentScriptPath.split(/\\|\//).pop()||'script')) : '(no script)';
+    model.appendChild(o);
+    model.disabled = true;
+  }
+}
+// The entry this page is showing; every library call names it explicitly.
+function libId() { return new URL(location.href).searchParams.get('id') || '0'; }
+// The videos this tab was opened for (`set`, in the order the picker sent them),
+// or null for the whole folder. Prev and Next move only within that set.
+function libSet() {
+  const s = new URL(location.href).searchParams.get('set');
+  return s ? s.split(',').map(Number) : null;
+}
+function libNeighbour(delta) {
+  const id = Number(libId());
+  const set = libSet();
+  if (!set) return id + delta >= 0 && id + delta < (state.entry_count || Infinity) ? id + delta : null;
+  const i = set.indexOf(id);
+  const j = i + delta;
+  return (i >= 0 && j >= 0 && j < set.length) ? set[j] : null;
+}
+async function libCall(url, payload) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  if (!r.ok) { $('err').textContent = await r.text(); return false; }
+  $('err').textContent = '';
+  state = await r.json();
+  return true;
+}
+// Re-seat the page on a state that changed under it (cache attached, restyle
+// toggled). Nothing here re-reads a video or re-runs a pipeline stage.
+async function libRefresh() {
+  setupLibraryMode();
+  renderTabs();
+  syncControls();
+  await Promise.all([fetchScript(), fetchConf(), fetchCompare()]);
+  renderSegs();
+}
+// The busy mark: spins while the page waits on the server, and when a message is
+// given, sets the status line to it (the server's own text replaces it after).
+// Operations can overlap (a comparison loads while a restyle runs), so the mark
+// counts them: it spins while any is open, and the status line gets back what
+// it said before once the last one ends (unless the server has written since).
+let libBusyCount = 0, libBusyMsg = null, libPrevText = null;
+function libBusy(on, msg) {
+  const s = $('libSpin');
+  libBusyCount = on ? libBusyCount + 1 : Math.max(0, libBusyCount - 1);
+  if (s) s.classList.toggle('hidden', libBusyCount === 0);
+  const st = $('libStatus');
+  if (on && msg !== undefined && st) {
+    if (libPrevText === null) libPrevText = st.textContent;
+    libBusyMsg = msg;
+    st.textContent = msg;
+  }
+  if (!on && libBusyCount === 0 && libPrevText !== null) {
+    if (st && st.textContent === libBusyMsg) st.textContent = libPrevText;
+    libPrevText = null;
+    libBusyMsg = null;
+  }
+}
+async function libAttach() {
+  const path = $('libCache').value.trim();
+  if (!path) { $('err').textContent = 'Enter a cache folder first.'; return; }
+  libBusy(true, 'attaching the cache folder: reading its files...');
+  try {
+    if (!await libCall('/api/cache', { id: Number(libId()), path, restyle: false })) return;
+    await libRefresh();
+  } finally { libBusy(false); }
+}
+function besideVideo() {
+  return (state.entry_video || '').replace(/\.[^./\\]+$/, '') + '.funscript';
+}
+// Restyle writes into the script file, so with a cache but no file yet the box
+// stays off and a hint says to save first.
+function updateRestyleHint() {
+  if (!libraryMode) return;
+  const need = !!state.cache_dir && !libraryCurrentScriptPath;
+  $('libSaveHint').classList.toggle('hidden', !need);
+  $('libRestyle').disabled = !state.cache_dir || need;
+}
+async function libToggleRestyle() {
+  const on = $('libRestyle').checked;
+  if (on && !confirm('Load the model bundle and re-run the cached-latents head pass for this script? Nothing is written to disk; Save / Save As write explicitly.')) {
+    $('libRestyle').checked = false;
+    return;
+  }
+  libBusy(true, on ? 'restyle: loading the model bundle and the head pass...' : 'restyle: turning off...');
+  try {
+    if (!await libCall('/api/restyle', { id: Number(libId()), enabled: on })) { $('libRestyle').checked = false; return; }
+    await libRefresh();
+    if (on) await postParams({ model: $('model').value });
+  } finally { libBusy(false); }
+}
+// Draft this one video: create mode runs on it in the background (its own
+// process), and the page follows its last line until it finishes.
+async function libDraftVideo() {
+  if (!libraryMode) return;
+  let q = 'Draft this video now? Create mode runs on it in the background and keeps its cache in the local cache folder.';
+  if (state.script_path) {
+    q += '\n\nThe script ' + state.script_path + ' will be replaced by the draft.';
+    q += state.hand_backup_present
+      ? '\nIts hand-made copy is already kept at:\n' + state.hand_backup
+      : '\nA copy of it is kept first at:\n' + state.hand_backup;
+  }
+  if (!confirm(q)) return;
+  libBusy(true, 'drafting: opening the draft window...');
+  const r = await fetch('/api/draft', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: Number(libId()) }) });
+  if (!r.ok) { libBusy(false); $('err').textContent = await r.text(); return; }
+  const poll = async () => {
+    const s = await (await fetch('/api/draft_status?id=' + encodeURIComponent(libId()))).json();
+    if (s.state === 'running') {
+      // the progress is in the draft's own window, which closes when it is done
+      libBusy(true, 'drafting this video in its own window -- this page reloads when it closes');
+      setTimeout(poll, 2000);
+      return;
+    }
+    libBusy(false);
+    if (s.state === 'done') {
+      // the file on disk changed under the page: a reload re-reads all of it, and
+      // the server attaches the new cache on the way in
+      libBusy(true, 'draft finished: reloading to attach its cache...');
+      location.reload();
+    } else {
+      $('libStatus').textContent = 'draft did not finish -- the draft window shows why';
+    }
+  };
+  setTimeout(poll, 1500);
+}
 async function fetchScript() {
-  const s = await (await fetch('/script/' + cur)).json();
+  var s = await (await fetch('/script/' + cur + (libraryMode ? ('?id=' + libId()) : ''))).json();
   actions = s.actions || [];
+  if (libraryMode && libraryOriginalActions === null) {
+    // The ORIGINAL is always the file on disk. /script/ may serve an in-memory
+    // restyle (it survives a reload), which must read as unsaved, not as saved.
+    let disk = null;
+    try {
+      const r = await fetch('/api/script?id=' + libId());
+      if (r.ok) disk = await r.json();
+    } catch (e) { disk = null; }
+    libraryOriginalActions = JSON.parse(JSON.stringify(disk ? (disk.actions || []) : actions));
+    libraryOriginalMeta = JSON.parse(JSON.stringify(disk ? (disk.metadata || {}) : (s.metadata || {})));
+    setLibraryDirty(false);
+  }
+  if (libraryMode) markDirtyFromEdits();
+  if (libraryMode) libraryMeta = s.metadata || {};
   // filled spans (ms ranges the background rhythm replaced) ride the
   // script's metadata, so a restyle refreshes them with the actions
   fillerSpans = (s.metadata && s.metadata.filler) || [];
@@ -1703,10 +1947,10 @@ function seedControls(p) {
   updateStyleUI();
   $('dwells').value = p.dwells;
   $('stillness').value = p.stillness;
-  const pk = (p.dwell_ramp != null) ? p.dwell_ramp : state.presets.dwells[p.dwells];
-  const se = (p.still_eps != null) ? p.still_eps : state.presets.stillness[p.stillness];
-  $('dwellsNum').value = Number(pk).toFixed(2);
-  $('stillNum').value = Math.round(se);
+  const pk = (p.dwell_ramp != null) ? p.dwell_ramp : (state.presets.dwells || {})[p.dwells];
+  const se = (p.still_eps != null) ? p.still_eps : (state.presets.stillness || {})[p.stillness];
+  $('dwellsNum').value = Number(pk ?? 0).toFixed(2);
+  $('stillNum').value = Number.isFinite(Number(se)) ? Math.round(Number(se)) : 0;
   $('intensity').value = p.intensity;
   // The ceiling comes from `unlock`, NOT from the value: a round-trip re-seeds
   // this control while the value it carries is still the old one, and inferring
@@ -1754,11 +1998,14 @@ function seedControls(p) {
 // about what will run. Reads the controls, so it serves both the round trip
 // and the immediate change.
 function syncFillerKnobs() {
-  const on = parseFloat($('fillGap').value) > 0;
+  const fg = $('fillGap');
+  const fp = $('fillPattern');
+  const fb = $('fillBurstKnob');
+  if (!fg || !fp || !fb) return;
+  const on = parseFloat(fg.value) > 0;
   for (const el of document.querySelectorAll('.dep-filler'))
     el.classList.toggle('hidden', !on);
-  $('fillBurstKnob').classList.toggle('hidden',
-    !(on && $('fillPattern').value === 'burst'));
+  fb.classList.toggle('hidden', !(on && fp.value === 'burst'));
 }
 
 // which preset the clip's numbers ARE, if any -- the select shows 'custom'
@@ -1827,8 +2074,12 @@ async function selectClip(i) {
   updateCropUI();
   renderTabs();
   syncControls();  // this clip's own knobs, model + recipe
-  spanLoad();      // ...and its own spans, from scratch
-  shotLoad();      // ...and its own shot cuts
+  if (!libraryMode) {
+    spanLoad();      // ...and its own spans, from scratch
+    shotLoad();      // ...and its own shot cuts
+  } else {
+    segs = []; hist = []; fut = []; selSeg = -1; shots = []; shotsDraft = [];
+  }
   updateStylingUI();
   await Promise.all([fetchScript(), fetchConf(), fetchCompare()]);
   // the conf arrives after the pieces do, and every piece row carries a number
@@ -1838,7 +2089,7 @@ async function selectClip(i) {
   // applied. AWAITED, so the page is not handed over half-decided: the sampling
   // is one instant re-style per model, and the reviewer said they would rather
   // wait it out than be shown a page whose pieces are about to change under it.
-  if (autoSuggest) await autoRunSuggestion(i);
+  if (!libraryMode && autoSuggest) await autoRunSuggestion(i);
 }
 
 // ---- models ------------------------------------------------------------------
@@ -1861,22 +2112,33 @@ function syncModels() {
   const sel = $('model');
   sel.innerHTML = '';
   for (const m of models) opt(sel, m.name, m.name);
-  // the two entries that are not models, and they ride every menu that re-tags a
-  // piece (this one, the piece list's, the bar's) so choosing one needs no new
-  // gesture -- the razor, the selection, undo and the history all just work.
-  opt(sel, MANUAL, '✎ ' + T('page.wave.head'));
-  // A borrowed piece has to be listed here too, or `syncModelSel` would set
-  // `sel.value` to a value with no option and the menu would fall back to
-  // showing whatever happens to be first -- a lie about which piece this is.
-  opt(sel, BORROW, '⇄ ' + T('page.borrow.head'));
+  // keep special entries so existing UI code remains stable
+  opt(sel, MANUAL, 'MANUAL ' + T('page.wave.head'));
+  opt(sel, BORROW, 'BORROW ' + T('page.borrow.head'));
+  // a library script's model menu only works once its cached session is opted in
+  sel.disabled = libraryMode && !state.restyle;
   labelModelSel();
-  // the script's own model stays listed, so the menu keeps its order
-  // through a swap, but a line cannot lie under itself
   const cmp = $('cmpSel');
   cmp.innerHTML = '';
   opt(cmp, '', T('page.compare.none'));
-  for (const m of models) opt(cmp, m.name, m.name, c && m.name === c.model);
-  if (pinned[cur]) opt(cmp, '#pinned', T('page.compare.pinned'));
+  if (libraryMode && state.restyle) {
+    // with the cache opted in, the compare menu is the models the cache can
+    // be read with: each one is a restyle in memory, not a file
+    for (const m of models) opt(cmp, m.name, m.name, c && m.name === c.model);
+    // the original is read-only: it can be compared, never swapped in
+    for (const d of (libraryDrafts || [])) if (d.original) opt(cmp, 'file:' + d.path, d.name);
+    cmp.disabled = false;
+    cmp.title = 'Compare against another model (restyled from the cache, in memory)';
+  } else if (libraryMode) {
+    for (const d of (libraryDrafts || [])) {
+      opt(cmp, d.original ? 'file:' + d.path : d.path, d.name + (d.path === libraryCurrentScriptPath ? ' (current)' : ''));
+    }
+    cmp.disabled = false;
+    cmp.title = libraryDrafts.length ? 'Compare against another existing script file' : 'No sibling scripts found';
+  } else {
+    for (const m of models) opt(cmp, m.name, m.name, c && m.name === c.model);
+    if (pinned[cur]) opt(cmp, '#pinned', T('page.compare.pinned'));
+  }
   cmp.value = pinOn[cur] ? '#pinned' : ((c && c.compare) || '');
   updateStylingUI();
   // the segment list is per clip and follows the base model the same way the
@@ -1916,9 +2178,35 @@ function syncModelSel(ms) {
 function labelModelSel() { menuPiece = -2; menuModel = null; syncModelSel(vid.currentTime * 1000); }
 async function fetchCompare() {
   cmpActions = [];
-  if (pinOn[cur]) { cmpActions = pinned[cur].actions; invalidate(); return; }
+  if (pinOn[cur] && pinned[cur]) { cmpActions = pinned[cur].actions; invalidate(); return; }
   const c = state.clips[cur];
-  if (!c || !c.compare) { invalidate(); return; }
+  const sel = $('cmpSel');
+  const chosen = sel ? sel.value : (c && c.compare);
+  if (!chosen) { invalidate(); return; }
+  // a file choice ("file:" + path) is read as it is on disk: no restyle, no cache
+  if (libraryMode && (chosen.startsWith('file:') || !state.restyle)) {
+    libBusy(true, 'loading the comparison...');
+    try {
+      const path = chosen.replace(/^file:/, '');
+      const s = await (await fetch('/api/compare?path=' + encodeURIComponent(path))).json();
+      const arr = s.actions || [];
+      cmpActions = (c && c.t0_ms) ? arr.map(a => ({ ...a, at: a.at - c.t0_ms })) : arr;
+    } catch (e) { cmpActions = []; }
+    finally { libBusy(false); }
+    invalidate();
+    return;
+  }
+  if (libraryMode && state.restyle) {
+    // a model's line is the restyle the server kept for it, in memory
+    libBusy(true, 'loading the comparison...');
+    try {
+      const s = await (await fetch('/compare/' + cur + '?id=' + libId())).json();
+      cmpActions = s.actions || [];
+    } catch (e) { cmpActions = []; }
+    finally { libBusy(false); }
+    invalidate();
+    return;
+  }
   const s = await (await fetch('/compare/' + cur)).json();
   // the same clock rebase as the clip's own script
   cmpActions = (s.actions || []).map(a => ({ ...a, at: a.at - (c.t0_ms || 0) }));
@@ -1933,7 +2221,7 @@ function pinNow() {
 function swap() {
   const c = state.clips[cur];
   const v = $('cmpSel').value;
-  if (!c || !v || c.styling) return;
+  if (!c || !v || c.styling || v.startsWith('file:')) return;
   if (v === '#pinned') {
     const p = pinned[cur];
     pinned[cur] = pinNow();
@@ -1949,6 +2237,9 @@ function swap() {
 // piece: the clip's own model is reached through the swap above, so an
 // accidental pick here can no longer rewrite every piece that follows the base.
 $('model').addEventListener('change', () => {
+  // A library file has no pieces: with the cache opted in, this menu restyles
+  // the whole script with the chosen model (in memory, like every restyle)
+  if (libraryMode) { if (state.restyle) postParams({ model: $('model').value }); return; }
   const c = state.clips[cur];
   const was = menuModel;
   if (!c || c.styling) { menuModel = null; syncModelSel(vid.currentTime * 1000); return; }
@@ -1958,6 +2249,9 @@ $('model').addEventListener('change', () => {
   if (segs[i].model === was) { menuModel = null; syncModelSel(vid.currentTime * 1000); }
 });
 $('cmpSel').addEventListener('change', () => {
+  if (libraryMode && $('cmpSel').value.startsWith('file:')) { updateStylingUI(); fetchCompare().then(() => { invalidate(); }); return; }
+  if (libraryMode && state.restyle) { postParams(); return; }
+  if (libraryMode) { fetchCompare().then(() => { invalidate(); }); return; }
   pinOn[cur] = $('cmpSel').value === '#pinned';
   postParams();
 });
@@ -2004,10 +2298,24 @@ function depthBody() {
   return out;
 }
 
+// A restyle can take seconds: the busy mark covers it from the change until the
+// new script and its comparison line are in place.
 async function postParams(over = {}) {
+  if (!libraryMode) return postParamsNow(over);
+  libBusy(true, 'restyling with ' + (over.model || $('model').value) + '...');
+  try { return await postParamsNow(over); } finally { libBusy(false); }
+}
+async function postParamsNow(over = {}) {
+  if (libraryMode && !state.restyle) {
+    // Without the cached-session opt-in, library mode never styles: the file is
+    // the only script and nothing here runs the models.
+    $('err').textContent = 'Library mode: attach a cache folder and tick "restyle from cache" to change the script. Nothing is written until Save / Save As.';
+    return;
+  }
   // the bank follows the switch on the click, not on the round trip
   syncFillerKnobs();
   const body = {
+    id: libraryMode ? Number(libId()) : undefined,
     clip: cur,  // the change is for the current script only
     // The clip's OWN model, which is the base every untouched piece follows.
     // The menu under the video no longer owns it: that menu is the CURRENT
@@ -2015,7 +2323,7 @@ async function postParams(over = {}) {
     // piece's model as the whole script's. A swap names the new base itself, in
     // `over`, which is why this is the state and not a control.
     model: (state.clips[cur] || {}).model || undefined,
-    compare: (!pinOn[cur] && $('cmpSel').value) || null,
+    compare: (!pinOn[cur] && $('cmpSel').value && !$('cmpSel').value.startsWith('file:') && $('cmpSel').value) || null,
     style: $('style').value,
     dwells: $('dwells').value,
     stillness: $('stillness').value,
@@ -2060,6 +2368,7 @@ async function postParams(over = {}) {
   renderTabs();
   syncControls();
   await settle(mine);
+  if (libraryMode) markDirtyFromEdits();   // a restyle is unsaved until Save / Save As
 }
 // Every re-style asks for a number; only the NEWEST one's answer is worth
 // reading. Turning a second knob while the first is still styling supersedes it
@@ -2071,7 +2380,7 @@ async function settle(epoch) {
     if (epoch !== styleEpoch) return;   // a newer change owns the answer now
     if (!state.clips[clip] || !state.clips[clip].styling) break;
     await new Promise(r => setTimeout(r, 120));
-    state = await (await fetch('/state')).json();
+    state = await (await fetch(libraryMode ? '/state?id=' + encodeURIComponent(libId()) : '/state')).json();
     if (epoch !== styleEpoch) return;
     renderTabs();
     updateStylingUI();
@@ -2093,7 +2402,8 @@ function updateStylingUI() {
   // pinning or swapping mid-style would take the knobs of one answer and the
   // line of the one before it
   $('cmpPin').disabled = busy;
-  $('cmpSwap').disabled = busy || !$('cmpSel').value;
+  $('cmpSwap').disabled = busy || !$('cmpSel').value || $('cmpSel').value.startsWith('file:') || (libraryMode && !state.restyle);
+  $('cmpSwap').classList.toggle('orig-cmp', $('cmpSel').value.startsWith('file:'));
   $('stylingNote').classList.toggle('hidden', !busy);
 }
 // the raw-number knobs + intensity/range restyle on change
@@ -2102,7 +2412,7 @@ for (const id of ['envSeed', 'intensity', 'rlo', 'rhi', 'mspeed', 'cutSmooth', '
                   'fillMinReal', 'fillRealV', 'fillModelW', 'fillRamp', 'fillBridge',
                   'fillSway', 'fillSwayS', 'fillPattern', 'fillBurst',
                   'fillRest'])
-  $(id).addEventListener('change', postParams);
+  $(id).addEventListener('change', () => postParams());
 // the filler preset seeds its bundle's numbers, then restyles; 'custom' is
 // a label, not an action
 $('fillerSel').addEventListener('change', () => {
@@ -2372,6 +2682,9 @@ $('done').onclick = async () => {
     return;
   }
   disarmDone();
+  // a cut edit still waiting out its pause goes out first, so it is the last
+  // thing the server is asked to read; the request is issued now, not awaited
+  flushShotsPost();
   try { await fetch('/done', { method: 'POST' }); } catch (e) { /* server already gone */ }
   waitNext();
 };
@@ -2899,6 +3212,20 @@ function drawTimeline(ms) {
   // the entire clip, so its pixels are a fact about the clip rather than the
   // playhead: drawn once into an offscreen bitmap and blitted thereafter.
   drawConfBandTimeline(w, h, dur);
+  // Library mode: the script's own speed, as a heat row along the bottom edge.
+  // Drawn AFTER the confidence band, which fills the same bottom strip; before
+  // this the speed row sat underneath it and only the filler/rarity bands showed.
+  if (libraryMode && actions.length > 1) {
+    for (let i = 0; i < actions.length - 1; i++) {
+      const p = actions[i], q = actions[i + 1];
+      const dt = q.at - p.at; if (dt <= 0) continue;
+      const x0 = X(Math.max(0, p.at)), x1 = X(Math.min(dur, q.at));
+      if (x1 <= x0) continue;
+      const sp = Math.abs(q.pos - p.pos) / (dt / 1000);
+      tlctx.fillStyle = heat(sp);
+      tlctx.fillRect(x0, h - 5, Math.max(1, x1 - x0), 4);
+    }
+  }
   // the span boundaries, last of the bands so nothing passes over them; the
   // playhead still goes on top, it is the thing you move most often
   drawSpanEdges(tlctx, X, w, h, 20);
@@ -3444,8 +3771,33 @@ function lerpHex(a, b, f) {
   const bl = Math.round((pa & 255) + ((pb & 255) - (pa & 255)) * f);
   return 'rgb(' + r + ',' + g + ',' + bl + ')';
 }
+let _heatCapMemo = {n:0, max:0, cap:500};
+function heatCap() {
+  if (actions.length < 2) return 500;
+  if (_heatCapMemo.n === actions.length && _heatCapMemo.max === (actions[actions.length-1].at||0)) return _heatCapMemo.cap;
+  let cap = 500;
+  if (libraryMode) {
+    // A library script is read at its own scale: the cap is the 95th-percentile
+    // stroke speed, so the ramp spreads over the motion that is actually there.
+    // The single fastest stroke (the old max-based cap) left nearly everything
+    // in the olive-to-yellow band and reserved the orange for a few outliers.
+    const sp = [];
+    for (let i = 0; i < actions.length - 1; i++) {
+      const dt = actions[i + 1].at - actions[i].at; if (dt <= 0) continue;
+      sp.push(Math.abs(actions[i + 1].pos - actions[i].pos) / (dt / 1000));
+    }
+    if (sp.length) {
+      sp.sort((a, b) => a - b);
+      const p95 = sp[Math.min(sp.length - 1, Math.floor(sp.length * 0.95))];
+      cap = Math.max(120, Math.min(500, p95 * 1.1 || 500));
+    }
+  }
+  _heatCapMemo = {n: actions.length, max: (actions[actions.length-1].at||0), cap};
+  return cap;
+}
 function heat(speed) {
-  const t = Math.max(0, Math.min(1, speed / 500));
+  const cap = heatCap();
+  const t = Math.max(0, Math.min(1, speed / cap));
   for (let i = 1; i < HEAT.length; i++) {
     if (t <= HEAT[i][0]) {
       const f = (t - HEAT[i - 1][0]) / (HEAT[i][0] - HEAT[i - 1][0] || 1);
@@ -5955,10 +6307,25 @@ function shotLoad() {
   shots = live.map(t => ({ t_ms: t }));
   renderShots();
 }
+// Cut edits come in bursts -- a drag, or a run of clicks on the timeline -- and
+// every list that reaches the server is a re-read of the whole video. Only the
+// last list of a burst is sent, once the hand has been still for a moment; Done
+// sends it at once rather than waiting.
+let shotsPostTimer = null;
+function queueShotsPost() {
+  clearTimeout(shotsPostTimer);
+  shotsPostTimer = setTimeout(flushShotsPost, 600);
+}
+function flushShotsPost() {
+  if (shotsPostTimer == null) return;
+  clearTimeout(shotsPostTimer);
+  shotsPostTimer = null;
+  postParams({ cuts_ms: shotsPayload() });
+}
 function commitShots() {
   renderShots();
   labelShots();
-  postParams({ cuts_ms: shotsPayload() });
+  queueShotsPost();
 }
 /** Throw this session's cut edits away and go back to what the video was read
  *  with. Undoable like any other edit, and a no-op when nothing was moved. */
@@ -6507,21 +6874,123 @@ function noteRenderer() {
     el.title = full;
   } catch (e) { /* a browser without WebGL simply shows nothing here */ }
 }
+function markDirtyFromEdits() {
+  if (!libraryMode || !libraryOriginalActions) return;
+  const a = JSON.stringify(actions.map(x => ({at:Math.round(x.at), pos:Math.round(x.pos)})));
+  const b = JSON.stringify(libraryOriginalActions.map(x => ({at:Math.round(x.at), pos:Math.round(x.pos)})));
+  setLibraryDirty(a !== b);
+}
+function hookLibraryDirty() {
+  // lightweight: mark dirty after pointer/key actions that may edit.
+  document.addEventListener('pointerup', () => { if (libraryMode) setTimeout(markDirtyFromEdits, 0); }, true);
+  document.addEventListener('keyup', () => { if (libraryMode) setTimeout(markDirtyFromEdits, 0); }, true);
+  document.addEventListener('click', () => { if (libraryMode) setTimeout(markDirtyFromEdits, 0); }, true);
+  window.addEventListener('input', () => { if (libraryMode) setTimeout(markDirtyFromEdits, 0); }, true);
+  window.addEventListener('beforeunload', (e) => {
+    if (!libraryMode || !libraryDirty) return;
+    e.preventDefault(); e.returnValue = '';
+  });
+}
+async function librarySave(asNew) {
+  if (!libraryMode) return;
+  // the default place: beside the video, under the video's own name
+  const beside = (state.entry_video || '').replace(/\.[^./\\]+$/, '') + '.funscript';
+  let target = libraryCurrentScriptPath;
+  if (asNew) {
+    // Save As: the system's window, at the video's folder, with the name to change
+    const r = await fetch('/api/pick_save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ suggest: target || beside }) });
+    const picked = r.ok ? (await r.json()).path : null;
+    if (!picked) return;
+    target = picked;
+  } else if (!target) {
+    target = beside;
+    const ex = await fetch('/api/script_file?path=' + encodeURIComponent(target));
+    if (ex.ok && !confirm('A script already exists here. Overwrite it?\n' + target)) return;
+  } else {
+    if (!confirm('Overwrite existing script?\n' + target)) return;
+  }
+  const body = {
+    path: target,
+    id: Number(libId()),
+    actions: actions.map(a => ({ at: Math.round(a.at), pos: Math.max(0, Math.min(100, Math.round(a.pos))) })),
+    metadata: libraryMeta || {},
+  };
+  libBusy(true, 'saving ' + target + '...');
+  let r;
+  try { r = await fetch('/api/save', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }); }
+  finally { libBusy(false); }
+  if (!r.ok) { $('err').textContent = await r.text(); return; }
+  libraryCurrentScriptPath = target;
+  libraryOriginalActions = JSON.parse(JSON.stringify(actions));
+  setLibraryDirty(false);
+  $('libPath').textContent = (state.entry_rel || '') + '  |  ' + libraryCurrentScriptPath;
+  updateRestyleHint();
+  $('libStatus').textContent = 'Saved: ' + libraryCurrentScriptPath;
+  try {
+    const id = new URL(location.href).searchParams.get('id') || '0';
+    const dr = await (await fetch('/api/drafts?id=' + encodeURIComponent(id))).json();
+    libraryDrafts = dr.drafts || [];
+    renderLibraryDrafts();
+  } catch {}
+}
+async function libraryRevert() {
+  if (!libraryMode || !libraryOriginalActions) return;
+  if (libraryDirty && !confirm('Discard unsaved changes and revert to original script?')) return;
+  // drop the in-memory restyle too, so a reload does not bring it back
+  const rv = await fetch('/api/revert', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: Number(libId()) }) });
+  if (rv.ok) state = await rv.json();
+  actions = JSON.parse(JSON.stringify(libraryOriginalActions));
+  libraryMeta = JSON.parse(JSON.stringify(libraryOriginalMeta || {}));
+  fillerSpans = (libraryMeta.filler) || [];
+  artifactSpans = (libraryMeta.artifacts) || [];
+  setLibraryDirty(false);
+  invalidate();
+  $('libStatus').textContent = 'Reverted to original script.';
+}
+async function libraryNavigate(delta) {
+  if (!libraryMode) return;
+  if (libraryDirty && !confirm('You have unsaved changes. Leave this script and discard them?')) return;
+  const next = libNeighbour(delta);
+  if (next == null) return;
+  const set = libSet();
+  location.href = '/edit?id=' + encodeURIComponent(String(next)) + (set ? '&set=' + set.join(',') : '');
+}
+
 // ---- boot ----------------------------------------------------------------
 (async () => {
   // the words first: every label built below is built in the right language
   await fetchLang();
   await fetchWaves();    // the wave list is data, and the panel needs it first
-  await fetchState();
+  // the server looks for this video's cache inside this request; the line is
+  // replaced by what it found (setupLibraryMode) once the state arrives
+  if (location.pathname === '/edit') libBusy(true, 'loading: looking for this video\'s cache in the local cache folder...');
+  try { await fetchState(); } finally { libBusy(false); }
   watchBoot();           // follow the remembered address into the next run
   noteRenderer();        // which GPU is drawing this page
-  await loadConfPrefs();  // which models vote, and whether to run unasked
-  await loadUiPrefs();    // how wide the workbench was left
+  if (!libraryMode) await loadConfPrefs();  // which models vote, and whether to run unasked
+  if (!libraryMode) await loadUiPrefs();    // how wide the workbench was left
   placeGrips();           // ...which moves the two splitters onto their edges
   buildPresetOptions();  // dropdown labels carry each preset's number
   sizeStrip();
   sizeTimeline();
   await selectClip(0);   // selects clip 0 and syncs its controls
+  if (libraryMode) {
+    // a cache found on the way in: style with the model the menu shows, so the
+    // viewer shows that model's script rather than the file as it was
+    if (state.restyle) {
+      libBusy(true, 'restyle: styling with ' + $('model').value + '...');
+      try { await postParams({ model: $('model').value }); } finally { libBusy(false); }
+    }
+    hookLibraryDirty();
+    $('libSave').addEventListener('click', () => librarySave(false));
+    $('libSaveAs').addEventListener('click', () => librarySave(true));
+    $('libRevert').addEventListener('click', () => libraryRevert());
+    $('libPrev').addEventListener('click', () => libraryNavigate(-1));
+    $('libNext').addEventListener('click', () => libraryNavigate(1));
+    $('libAttach').addEventListener('click', () => libAttach());
+    $('libDraft').addEventListener('click', () => libDraftVideo());
+    $('libRestyle').addEventListener('change', () => libToggleRestyle());
+  }
   tick();
 })();
 </script>

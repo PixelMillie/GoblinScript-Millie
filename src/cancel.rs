@@ -60,6 +60,21 @@ pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// client that cancelled one session's draft has not cancelled the next one.
 pub fn reset() {
     ASKS.store(0, Ordering::Relaxed);
+    STOP_AFTER.store(false, Ordering::Relaxed);
+}
+
+/// The gentler stop, for a long run: finish the video in hand, then start no
+/// more. Unlike Ctrl-C nothing is unwound, so nothing is left half-written.
+static STOP_AFTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask for a stop after the current video (S).
+pub fn stop_after_video() {
+    STOP_AFTER.store(true, Ordering::Relaxed);
+}
+
+/// Has a stop after the current video been asked for?
+pub fn stop_after_video_requested() -> bool {
+    STOP_AFTER.load(Ordering::Relaxed)
 }
 
 /// Was this error a cancellation rather than a failure?

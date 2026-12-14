@@ -28,7 +28,7 @@ pub fn norm_key(spec: &Transcode) -> String {
 /// never handed to a normal one.
 pub const NORM_SOURCE: &str = "source";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CacheMeta {
     pub rows: usize,
     pub dim: usize,
