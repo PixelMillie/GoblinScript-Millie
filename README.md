@@ -2,7 +2,7 @@
 
 # GoblinScript
 
-[![CI](https://github.com/Kotone-Hikaru/GoblinScript-Sakuya/actions/workflows/ci.yml/badge.svg)](https://github.com/Kotone-Hikaru/GoblinScript-Sakuya/actions/workflows/ci.yml)
+[![CI](https://github.com/PixelMillie/GoblinScript-Millie/actions/workflows/ci.yml/badge.svg)](https://github.com/PixelMillie/GoblinScript-Millie/actions/workflows/ci.yml)
 
 Drop in a video, get a funscript. **Made by real goblins.**
 
@@ -12,14 +12,16 @@ as `video.funscript`, ready for any player that reads funscripts. Treat it as
 a solid first draft -- the goblin aims to nail the rhythm and the timing, and
 you can fine-tune anything else in your favorite editor.
 
-> **This is a fork of ofs69's GoblinScript.**
-> [Kotone-Hikaru/GoblinScript-Sakuya](https://github.com/Kotone-Hikaru/GoblinScript-Sakuya)
-> builds on [ofs69/GoblinScript](https://github.com/ofs69/GoblinScript) -- a GPU
-> throttle, the spanning bench, hand-drawn wave pieces, a slider panel, a shelter
-> for the picture, a batch crop pass and a window that comes forward when it
-> wants you. The app, its pages, the training pipeline and the models are
-> **ofs69's work**; everything that is not listed under
-> [What this fork adds](#what-this-fork-adds) is theirs. See [Credits](#credits).
+> **This is the Millie fork of GoblinScript Sakuya.**
+> [PixelMillie/GoblinScript-Millie](https://github.com/PixelMillie/GoblinScript-Millie)
+> is built on [Kotone-Hikaru/GoblinScript-Sakuya](https://github.com/Kotone-Hikaru/GoblinScript-Sakuya),
+> which is itself built on [ofs69/GoblinScript](https://github.com/ofs69/GoblinScript).
+> It adds a library browser, a web editor with restyle from cache, a batch
+> conversion between models with undo, and a draft button for videos without a
+> script. Everything in [What the Millie fork adds](#what-the-millie-fork-adds)
+> is this fork's; everything in [What this fork adds](#what-this-fork-adds) is
+> Kotone-Hikaru's; the app, its pages, the training pipeline and the models are
+> ofs69's. See [Credits](#credits).
 
 > **This repository is the inference client only.**
 >
@@ -144,6 +146,138 @@ of it and bends the level around it toward the author's; the model's other
 reversal times stay where they were. A seed that moved is head-stage work:
 the call answers `409 redecoding` and the session reads `working` until the
 tracks are back.
+
+## What the Millie fork adds
+
+This fork works on the videos and scripts you already have, not only on new
+ones. A library folder opens in a web editor, a batch converts existing scripts
+to another model and keeps a way back, and a draft button builds what a video
+needs when it has nothing yet. Nothing here touches a file unless you press
+Save, Draft or Batch, and every replace keeps the old file unless you choose
+otherwise.
+
+### Library and the web editor
+
+```
+goblinscript --library "D:\clips"                  every video in that folder, in the editor
+goblinscript --library "D:\clips" --cache "E:\cache"   with the cache root you keep
+```
+
+The library lists the folder's own videos (not its subfolders). Each video's
+cache is found by a fingerprint of the file (its length and its first and last
+1 MB), inside the cache root. The root is `cache` beside the exe unless
+`--cache` says otherwise.
+
+* **Cache found:** it is attached on the way in, restyle is ticked, and the
+  status line says where it came from. Pick another folder to use a different
+  cache.
+* **No cache:** the status line says so. Attach a cache folder by hand, or press
+  **draft this video**: create mode runs on that one video in its own window,
+  keeps the cache, and the page reloads when the window closes.
+* **Restyle from cache** re-styles the script with any model the cache can be
+  read with. The result is in memory until you press Save.
+* **Compare** lists the other models (in memory), the other script files beside
+  the video, and the **original** hand-made script as first found. The original
+  is read only: its swap button is black and disabled.
+* **Save** writes `<video>.funscript` beside the video when there is no script
+  yet, and asks before overwriting one. **Save As** opens the Windows Save
+  dialog at the video's folder.
+* **Prev / Next** move through the videos you opened together, in order.
+
+A hand-made script is copied once to `goblinscript-backups\<name>.funscript.hand.bak`
+beside the video, the first time it is opened in the editor or the review. Later
+opens reuse that copy, so the original is always there to compare against.
+
+A save from the editor counts as hand work when its points are neither the
+restyle in memory nor what the file already holds. Saving a restyle, or saving
+without changes, does not.
+
+### Picker: review and create
+
+**Tab** switches between create and review. The picker's colours flip with it,
+so you can tell which mode you are in.
+
+**Review** opens scripts in the editor:
+
+* **Enter** opens the video under the cursor, **S** opens the selection
+  (Space selects, **A** selects all).
+* A video with no script can be selected and opened. Its status line says
+  whether a cache was found.
+* A hand-made script asks first: a copy goes to `goblinscript-backups`, and the
+  video then opens with the original still in place.
+
+**Create** drafts videos as before, with two prompts added:
+
+* **S** asks whether to keep the working files after each video. Keeping them
+  (about 1 MB per second of video) lets a later batch convert those scripts to
+  another model, and a re-draft skips the slow work. Deleting them saves the
+  disk space but means a later batch needs the video drafted again.
+* If a selected video already has a hand-made script and overwrite (**F**) is
+  off, you choose: back the hand-made script up and draft (the old file moves
+  into `goblinscript-backups`, and its path is printed when the video starts),
+  or cancel. **F** on replaces the script with no backup.
+
+The picker's tags show what each script is: **[ai]** a machine script,
+**[hand]** a hand-made one, **[converted]** a batch made it (green) and
+**[converted, no backup]** a batch replaced it with no backup (red). A
+converted script also shows what it started as, so `[ai] [converted]` means it
+was machine-made before.
+
+### Batch conversion
+
+In review, press **B** and choose the videos. The steps are:
+
+1. **Cache root:** the folder that holds the per-video caches.
+2. **Model:** one of the models the cache can be read with.
+3. **Output:** a new `<video>.<model>.funscript` beside each video (the
+   default), a replace that keeps the old file as a backup, or a replace with no
+   backup (red).
+4. **Confirm:** **D** runs a dry run that lists what would happen and writes
+   nothing. **Enter** starts the batch, and **S** stops it after the video in
+   hand.
+
+What the batch does:
+
+* A video that already is the chosen model is left alone.
+* A hand-made script is never replaced by a batch. It is skipped and listed.
+* A video with **no script** is rebuilt from its cache as `<video>.funscript`,
+  the name create mode uses, so the picker and the editor read it as a normal
+  script. With no cache it is skipped.
+* Each video's line in the panel shows the outcome, how long it took and how
+  long the video is. The log has every stage's time.
+
+Every batch writes three files to `goblinscript-reports` beside the exe: the CSV
+of what happened, the undo manifest, and `goblinscript-batch.log`. The newest 20
+batches are kept; the run says when older reports are removed.
+
+**Undo:** in review, press **Z** to see what undoing the newest batch would do,
+then **Enter** to undo it. A new file is removed. A replaced script is restored
+from its backup. A replace with no backup cannot be undone, and the panel says
+so. Once a batch is undone its manifest is renamed, so it cannot be undone
+twice. From the command line:
+
+```
+goblinscript --undo-batch "goblinscript-reports\goblinscript-batch-<time>.manifest.json"
+```
+
+### Where things are
+
+| What | Where |
+|---|---|
+| Per-video caches | the cache root: `cache` beside the exe, or `--cache` |
+| Browser copies of videos the browser cannot play | `<cache root>\playback` |
+| Backups of replaced or hand-made scripts | `goblinscript-backups` beside each video |
+| Batch CSV, undo manifest and log | `goblinscript-reports` beside the exe (newest 20 batches) |
+| Drafts run from the editor | their own console window; closes when done |
+
+### Requirements for this fork
+
+* The same as above: an NVIDIA card for the CUDA zips, ffmpeg and ffprobe on the
+  PATH.
+* Caches take about 1 MB of disk per second of video. A 5-minute video is about
+  300 MB.
+* The Windows DirectML zip is not in the first Millie release. The Windows CUDA
+  and Linux CUDA zips are.
 
 ## What this fork adds
 
@@ -614,6 +748,11 @@ names to put there, out of NVIDIA's redistributable archives at
 `music/` is empty in a checkout and the app runs silent; any General MIDI
 `.mid` files dropped in there become the playlist.
 
+The Millie release's Linux CUDA zip is built by GitHub Actions from a version
+tag. Its Windows CUDA zip is built on the maintainer's machine with
+`build.bat cuda` and attached by hand, because the Windows job in CI cannot yet
+link the CUDA runtime it needs. The DirectML zip waits for the same fix.
+
 The release zips are built by GitHub Actions from a version tag. The inputs a
 checkout lacks sit on the permanent `bundle` release of this repository:
 `bundle.zip`, the perception and every model both platforms run, and
@@ -637,6 +776,10 @@ original.
 The one exception is the two `anime-*` models: those were trained here, with
 ofs69's own training pipeline, from an upstream checkpoint. Every other model in
 the bundle is upstream's.
+
+The Millie fork is [PixelMillie](https://github.com/PixelMillie)'s: the library,
+the web editor and its restyle from cache, the batch conversion with undo, the
+draft button, and the prompts and reports around them.
 
 The [Sakuya fork](https://github.com/Kotone-Hikaru/GoblinScript-Sakuya) was made
 by [Kotone-Hikaru](https://github.com/Kotone-Hikaru), mostly as an experiment in
