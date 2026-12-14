@@ -145,8 +145,8 @@ jobs:
           (cd inputs && grep -q "${{ matrix.bundle }}" pins \
              && sha256sum -c --ignore-missing pins)
           mkdir -p bundle music
-          unzip -q "inputs/${{ matrix.bundle }}" -d bundle
-          unzip -q inputs/music.zip -d music
+          if [ "$RUNNER_OS" = Windows ]; then python -m zipfile -e "inputs/${{ matrix.bundle }}" bundle; else unzip -q "inputs/${{ matrix.bundle }}" -d bundle || [ $? -eq 1 ]; fi
+          if [ "$RUNNER_OS" = Windows ]; then python -m zipfile -e inputs/music.zip music; else unzip -q inputs/music.zip -d music; fi
           ls bundle music
 
       # NVIDIA's redistributable runtime, which every CUDA zip carries beside
@@ -188,7 +188,7 @@ jobs:
             echo "fetching $(basename "$u")"
             curl -fsSL -o "nvidia/a.$ext" "$u"
             case $ext in
-              zip) unzip -q "nvidia/a.zip" -d nvidia ;;
+              zip) if [ "$RUNNER_OS" = Windows ]; then python -m zipfile -e "nvidia/a.zip" nvidia; else unzip -q "nvidia/a.zip" -d nvidia; fi ;;
               tar.xz) tar -xf "nvidia/a.tar.xz" -C nvidia ;;
             esac
             rm "nvidia/a.$ext"
@@ -253,7 +253,7 @@ jobs:
           base=https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VER
           if [ "$RUNNER_OS" = "Windows" ]; then
             curl -fsSL -o ort/a.zip "$base/onnxruntime-win-x64-gpu_cuda12-$ORT_VER.zip"
-            unzip -q ort/a.zip -d ort
+            if [ "$RUNNER_OS" = Windows ]; then python -m zipfile -e ort/a.zip ort; else unzip -q ort/a.zip -d ort; fi
           else
             curl -fsSL -o ort/a.tgz "$base/onnxruntime-linux-x64-gpu_cuda12-$ORT_VER.tgz"
             tar -xzf ort/a.tgz -C ort
