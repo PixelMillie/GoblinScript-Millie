@@ -779,7 +779,11 @@ the bundle is upstream's.
 
 The Millie fork is [PixelMillie](https://github.com/PixelMillie)'s: the library,
 the web editor and its restyle from cache, the batch conversion with undo, the
-draft button, and the prompts and reports around them.
+draft button, and the prompts and reports around them. Most of the code for
+these was written by an AI coding assistant (Claude) working from PixelMillie's
+instructions. PixelMillie chose the features, decided how they should behave,
+and tested them; the assistant wrote and checked the code, and the mistakes
+along the way were found by testing on real videos.
 
 The [Sakuya fork](https://github.com/Kotone-Hikaru/GoblinScript-Sakuya) was made
 by [Kotone-Hikaru](https://github.com/Kotone-Hikaru), mostly as an experiment in
