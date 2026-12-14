@@ -60,10 +60,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Windows packs two: the DirectML zip everyone can run, and the CUDA
-          # zip that NVIDIA owners can take instead.
+          # Windows packs the DirectML zip here. The CUDA zip for Windows is built
+          # on the author's machine and attached by hand: the Windows CI build
+          # cannot link Microsoft's CUDA runtime, whose download is gone.
           - os: windows-latest
-            dist: --cuda
+            dist: ""
             bundle: bundle.zip
           # The prebuilt ONNX Runtime for Linux links against glibc 2.38 and
           # the libstdc++ of GCC 13, so 24.04 is the oldest runner that links
@@ -160,6 +161,7 @@ jobs:
       # not arrive, so a moved archive stops the pack rather than shipping a
       # zip that dies at its first convolution.
       - name: Fetch NVIDIA's CUDA runtime
+        if: runner.os == 'Linux'
         shell: bash
         env:
           CUDA_REDIST: https://developer.download.nvidia.com/compute/cuda/redist
@@ -244,6 +246,7 @@ jobs:
         run: mkdir -p target/release/build/examples target/release/build/deps
 
       - name: Fetch Microsoft's ONNX Runtime
+        if: runner.os == 'Linux'
         shell: bash
         env:
           ORT_VER: 1.28.1
